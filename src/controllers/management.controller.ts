@@ -1427,6 +1427,8 @@ export const getAllEmployees = async (req: Request, res: Response) => {
     review_bonus_rate: true,
     kpi_piercing_service_bonus: true,
     kpi_jewelry_bonus: true,
+    is_paystub_on: true,
+    booking_comission: true,
   };
 
   // Owners and Admins see the full list
@@ -1504,6 +1506,8 @@ export const editEmployee = async (req: Request, res: Response) => {
       "review_bonus_rate",
       "kpi_piercing_service_bonus",
       "kpi_jewelry_bonus",
+      "is_paystub_on",
+      "booking_comission",
     ];
 
     possibleFields.forEach((field) => {
@@ -1539,6 +1543,8 @@ export const editEmployee = async (req: Request, res: Response) => {
         sale_content_bonus: true,
         is_reception: true,
         is_piercing: true,
+        is_paystub_on: true,
+        booking_comission: true,
       },
     });
 

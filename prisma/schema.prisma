@@ -42,6 +42,8 @@ model User {
   position                 PositionRole         @default(general)
   sale_content_bonus       Float?               @default(0)
   new_wage                 Float?               @default(0)
+  is_paystub_on            Boolean              @default(false)
+  booking_comission        Float                @default(0.01)
   
   Appointment              Appointment[]        @relation("AssignedBy")
   Appoinment               Appointment[]

@@ -2116,11 +2116,12 @@ export const sendWeeklyReceptionPaystub = async (
 ) => {
   try {
     console.log("Starting weekly reception paystub generation...");
-    const dataArtist = [
-      { userId: "0ae16fcd-9ca3-4463-94f4-2aecb02f1745", isFree15Hour: false }, // Andrea
-      { userId: "8502391d-7aa2-475c-b719-03107497b396", isFree15Hour: false }, // Mervic
-      // { userId: "dd1c0e82-6dd9-45d6-ade0-cec7218f3d28", isFree15Hour: false }, //Lenci
-    ];
+    const receptionists = await prisma.user.findMany({
+      where: {
+        position: "receptionist",
+        is_paystub_on: true,
+      },
+    });
 
     const results = [];
 
@@ -2140,8 +2141,9 @@ export const sendWeeklyReceptionPaystub = async (
       currentDayCursor = currentDayCursor.add(1, "day");
     }
 
-    for (const artist of dataArtist) {
-      const { userId, isFree15Hour } = artist;
+    for (const user of receptionists) {
+      const { id: userId } = user;
+      const isFree15Hour = false;
 
       const week = await getReceptionWeekData(
         String(userId),
@@ -2208,7 +2210,8 @@ export const sendWeeklyReceptionPaystub = async (
 
       let totalBookingVolume = 0;
       let qualifiedBookingCount = 0;
-      const bookingCommRate = 0.01;
+      const bookingCommRate = user.booking_comission ?? 0.01;
+      const bookingCommPercent = bookingCommRate * 100;
 
       apiDataCache.forEach((items) => {
         const paidBookings = items.filter(
@@ -2529,9 +2532,9 @@ export const sendWeeklyReceptionPaystub = async (
                 bookingCommission > 0
                   ? `
               <tr>
-                <td><strong>Booking Commissions (1%)</strong></td>
+                <td><strong>Booking Commissions (${bookingCommPercent.toFixed(2)}%)</strong></td>
                 <td>$${totalBookingVolume.toFixed(2)} vol</td>
-                <td>1%</td>
+                <td>${bookingCommPercent.toFixed(2)}%</td>
                 <td style="text-align:right; font-weight:bold; color:#16a34a;">$${bookingCommission.toFixed(2)}</td>
               </tr>`
                   : ""
