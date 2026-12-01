@@ -7,6 +7,7 @@ import { SquareClient, SquareEnvironment } from "square";
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
+import puppeteer from "puppeteer";
 import { imageKit } from "../utils/imagekit";
 import { sendSMS } from "../utils/sms";
 
@@ -43,8 +44,6 @@ const GIFT_CARD_DESIGNS = {
 
 type GiftCardDesign = keyof typeof GIFT_CARD_DESIGNS;
 
-const giftCardImageUrls = new Map<GiftCardDesign, Promise<string>>();
-
 function isGiftCardDesign(value: unknown): value is GiftCardDesign {
   return typeof value === "string" && value in GIFT_CARD_DESIGNS;
 }
@@ -64,34 +63,130 @@ function normalizeSmsPhone(value: string): string | null {
   return /^\+[1-9]\d{7,14}$/.test(normalized) ? normalized : null;
 }
 
-function getGiftCardImageUrl(design: GiftCardDesign): Promise<string> {
-  const cached = giftCardImageUrls.get(design);
-  if (cached) return cached;
-
+async function createGiftCardImage(
+  giftCard: {
+    id: string;
+    code: string;
+    initialAmount: number;
+    buyerName: string;
+    recipientName: string;
+  },
+  design: GiftCardDesign,
+): Promise<string> {
   const asset = GIFT_CARD_DESIGNS[design];
   const imagePath = path.resolve(
     __dirname,
     "../../public/gift-cards",
     asset.fileName,
   );
-  const upload = Promise.resolve()
-    .then(() =>
-      imageKit.upload({
-        file: fs.readFileSync(imagePath),
-        fileName: asset.fileName,
-        folder: "/gift-cards",
-        useUniqueFileName: false,
-        overwriteFile: true,
-      }),
-    )
-    .then((result) => result.url)
-    .catch((error) => {
-      giftCardImageUrls.delete(design);
-      throw error;
-    });
+  const imageData = fs.readFileSync(imagePath).toString("base64");
+  const dark = design === "BLACK_SEIGAIHA";
+  const background = dark ? "#191817" : "#FFF9EC";
+  const textColor = dark ? "#FFF6E7" : "#201D19";
+  const codeBackground = dark ? "#2B2420" : "#EEE0CD";
+  const accent = dark ? "#FF894B" : "#872E1E";
+  const border = dark ? "#534131" : "#AB654F";
+  const browser = await puppeteer.launch({
+    headless: true,
+    args: ["--no-sandbox", "--disable-setuid-sandbox"],
+  });
 
-  giftCardImageUrls.set(design, upload);
-  return upload;
+  try {
+    const page = await browser.newPage();
+    await page.setViewport({ width: 1200, height: 675, deviceScaleFactor: 1 });
+    await page.setContent(
+      `<html><head><style>
+        * { box-sizing: border-box; }
+        html, body { width: 1200px; height: 675px; margin: 0; }
+        body {
+          display: grid;
+          place-items: center;
+          background: #F1ECE2;
+          color: ${textColor};
+          font-family: Arial, Helvetica, sans-serif;
+        }
+        .card {
+          width: 1160px;
+          height: 635px;
+          padding: 18px;
+          border: 2px solid ${border};
+          border-radius: 32px;
+          background: ${background} url("data:image/jpeg;base64,${imageData}") center / cover no-repeat;
+        }
+        .frame {
+          height: 100%;
+          padding: 42px;
+          border: 2px solid ${border};
+          border-radius: 20px;
+        }
+        .panel {
+          width: 680px;
+          padding: 28px 34px;
+          border-radius: 16px;
+          background: ${background}E8;
+        }
+        .brand {
+          margin: 0 0 12px;
+          font-size: 19px;
+          font-weight: 700;
+          letter-spacing: 1px;
+        }
+        h1 { margin: 0; font-size: 43px; line-height: 1.1; }
+        .amount {
+          margin: 8px 0 10px;
+          font-size: 64px;
+          font-weight: 900;
+          line-height: 1.1;
+        }
+        .recipient { margin: 0 0 18px; font-size: 20px; overflow-wrap: anywhere; }
+        .code {
+          padding: 14px 18px;
+          border-radius: 10px;
+          background: ${codeBackground};
+        }
+        .label {
+          margin: 0 0 5px;
+          color: ${accent};
+          font-size: 15px;
+          font-weight: 700;
+          letter-spacing: 1px;
+        }
+        .value {
+          margin: 0;
+          color: ${textColor};
+          font-family: "Courier New", monospace;
+          font-size: 34px;
+          font-weight: 700;
+          letter-spacing: 3px;
+        }
+        .footer { margin: 13px 0 0; font-size: 16px; }
+      </style></head>
+      <body><main class="card"><section class="frame"><div class="panel">
+        <p class="brand">HYPER INKERS / SAN ANTONIO</p>
+        <h1>E-GIFT CARD</h1>
+        <p class="amount">$${giftCard.initialAmount.toFixed(2)}</p>
+        <p class="recipient">For ${escapeHtml(giftCard.recipientName)} from ${escapeHtml(giftCard.buyerName)}</p>
+        <div class="code">
+          <p class="label">REDEMPTION CODE</p>
+          <p class="value">${escapeHtml(giftCard.code)}</p>
+        </div>
+        <p class="footer">Show this code at checkout. Gift cards do not expire.</p>
+      </div></section></main></body></html>`,
+      { waitUntil: "load" },
+    );
+
+    const image = await page.screenshot({ type: "jpeg", quality: 90 });
+    const result = await imageKit.upload({
+      file: Buffer.from(image),
+      fileName: `gift-card-${giftCard.id}.jpg`,
+      folder: "/gift-cards/sent",
+      useUniqueFileName: false,
+      overwriteFile: false,
+    });
+    return result.url;
+  } finally {
+    await browser.close();
+  }
 }
 
 function renderGiftCardEmail(
@@ -105,42 +200,26 @@ function renderGiftCardEmail(
   design: GiftCardDesign,
   imageUrl: string,
 ) {
-  const dark = design === "BLACK_SEIGAIHA";
-  const background = dark ? "#191817" : "#FFF9EC";
-  const textColor = dark ? "#FFF6E7" : "#201D19";
-  const codeBackground = dark ? "#2B2420" : "#EEE0CD";
-  const accent = dark ? "#FF894B" : "#872E1E";
-  const border = dark ? "#534131" : "#AB654F";
   const artUrl = escapeHtml(imageUrl);
   const amount = `$${giftCard.initialAmount.toFixed(2)}`;
   const recipientName = escapeHtml(giftCard.recipientName);
   const buyerName = escapeHtml(giftCard.buyerName);
   const giftMessage = giftCard.giftMessage
-    ? `<p style="margin:12px 0;color:${textColor};">"${escapeHtml(giftCard.giftMessage)}"</p>`
+    ? `<p style="margin:12px 0;color:#201D19;">"${escapeHtml(giftCard.giftMessage)}"</p>`
     : "";
 
   return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#F1ECE2" style="background-color:#F1ECE2;">
     <tr><td align="center" style="padding:26px 12px;font-family:Arial,Helvetica,sans-serif;">
       <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:620px;">
-        <tr><td bgcolor="${background}" background="${artUrl}" style="padding:10px;background-color:${background};background-image:url('${artUrl}');background-repeat:no-repeat;background-position:right center;background-size:cover;border-radius:16px;border:1px solid ${border};">
-          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-radius:10px;border:1px solid ${border};">
-            <tr><td style="padding:16px 15px 0;color:${textColor};">
-              <p style="margin:0 0 11px;font-size:13px;line-height:18px;font-weight:bold;letter-spacing:0.5px;">HYPER INKERS &nbsp;/&nbsp; SAN ANTONIO</p>
-              <h1 style="font-size:30px;line-height:34px;margin:0;font-weight:900;color:${textColor};">E-GIFT CARD</h1>
-              <p style="font-size:49px;line-height:54px;margin:4px 0 15px;font-weight:900;color:${textColor};">${amount}</p>
-              <p style="margin:0 0 12px;color:${textColor};">For ${recipientName} from ${buyerName}</p>
-              ${giftMessage}
-            </td></tr>
-            <tr><td style="padding:0 15px 16px;">
-              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="${codeBackground}" style="background-color:${codeBackground};border-radius:8px;">
-                <tr><td style="padding:11px 13px 12px;">
-                  <p style="font-size:12px;line-height:17px;margin:0 0 4px;color:${accent};font-weight:bold;">REDEMPTION CODE</p>
-                  <p style="font-family:'Courier New',monospace;font-size:22px;line-height:28px;margin:0;color:${textColor};font-weight:bold;overflow-wrap:anywhere;word-break:break-word;user-select:text;">${escapeHtml(giftCard.code)}</p>
-                </td></tr>
-              </table>
-              <p style="margin:13px 0 0;color:${textColor};font-size:14px;line-height:20px;">Show this code at checkout. Gift cards do not expire.</p>
-            </td></tr>
-          </table>
+        <tr><td style="padding:0 0 18px;">
+          <img src="${artUrl}" alt="Hyper Inkers ${escapeHtml(GIFT_CARD_DESIGNS[design].label)} e-gift card for ${amount}. Redemption code: ${escapeHtml(giftCard.code)}" width="620" style="display:block;width:100%;height:auto;border-radius:16px;" />
+        </td></tr>
+        <tr><td style="padding:0 8px;color:#201D19;">
+          <p>Hi ${recipientName},</p>
+          <p>${buyerName} sent you a ${amount} gift card.</p>
+          ${giftMessage}
+          <p>Your redemption code: <strong style="font-family:'Courier New',monospace;font-size:20px;">${escapeHtml(giftCard.code)}</strong></p>
+          <p>Show this code at checkout. Gift cards do not expire.</p>
         </td></tr>
       </table>
     </td></tr>
@@ -174,6 +253,7 @@ async function generateUniqueCode() {
 }
 
 async function sendGiftCardNotifications(giftCard: {
+  id: string;
   code: string;
   initialAmount: number;
   discountAmount: number;
@@ -221,7 +301,10 @@ async function sendGiftCardNotifications(giftCard: {
     }) },
   ];
 
-  const imageUrl = getGiftCardImageUrl(giftCard.cardDesign as GiftCardDesign);
+  const imageUrl = createGiftCardImage(
+    giftCard,
+    giftCard.cardDesign as GiftCardDesign,
+  );
   notifications.push({
     name: "recipient email",
     task: imageUrl.then((url) =>
