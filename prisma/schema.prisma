@@ -525,6 +525,7 @@ model FormBookingRequest {
   description String
   status      FormBookingStatus @default(new)
   note        String?
+  history     Json     @default("[]")
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 

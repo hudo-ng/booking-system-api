@@ -49,17 +49,44 @@ export async function runFormBookingAutoMatch(): Promise<number> {
         const appointment = findMatchingFormAppointment(booking, appointments);
         if (!appointment) continue;
 
-        const result = await prisma.formBookingRequest.updateMany({
-          where: {
-            id: booking.id,
-            status: { in: [FormBookingStatus.new, FormBookingStatus.pending] },
-          },
-          data: {
-            status: FormBookingStatus.booked,
-            note: `Automatically marked booked: matched appointment ${appointment.id}.`,
-          },
+        const result = await prisma.$transaction(async (transaction) => {
+          const current = await transaction.formBookingRequest.findUnique({
+            where: { id: booking.id },
+          });
+          if (
+            !current ||
+            (current.status !== FormBookingStatus.new &&
+              current.status !== FormBookingStatus.pending)
+          ) {
+            return 0;
+          }
+
+          const history = Array.isArray(current.history)
+            ? current.history
+            : [];
+          const updated = await transaction.formBookingRequest.updateMany({
+            where: {
+              id: booking.id,
+              status: current.status,
+            },
+            data: {
+              status: FormBookingStatus.booked,
+              note: `Automatically marked booked: matched appointment ${appointment.id}.`,
+              history: [
+                ...history,
+                {
+                  from: current.status,
+                  to: FormBookingStatus.booked,
+                  changedAt: new Date().toISOString(),
+                  changedByUserId: "system",
+                  note: `Automatically matched appointment ${appointment.id}.`,
+                },
+              ],
+            },
+          });
+          return updated.count;
         });
-        updatedCount += result.count;
+        updatedCount += result;
       }
 
       cursor = { id: bookings[bookings.length - 1].id };

@@ -893,6 +893,18 @@ export const getFormBookingRequests = async (req: Request, res: Response) => {
   }
 };
 
+export const getNewFormBookingCount = async (_req: Request, res: Response) => {
+  try {
+    const count = await prisma.formBookingRequest.count({
+      where: { status: FormBookingStatus.new },
+    });
+    return res.json({ count });
+  } catch (error) {
+    console.error("Get new form booking count error:", error);
+    return res.status(500).json({ error: "Internal server error" });
+  }
+};
+
 export const updateFormBookingRequestStatus = async (
   req: Request,
   res: Response,
@@ -916,6 +928,7 @@ export const updateFormBookingRequestStatus = async (
   }
 
   const status = body.status as FormBookingStatus;
+  const { userId } = (req as any).user as { userId?: string };
   const noteProvided = Object.prototype.hasOwnProperty.call(body, "note");
   if (noteProvided && body.note !== null && typeof body.note !== "string") {
     return res.status(400).json({ error: "Note must be text" });
@@ -936,16 +949,49 @@ export const updateFormBookingRequestStatus = async (
     });
   }
 
-  const updateData: Prisma.FormBookingRequestUpdateInput = { status };
-  if (noteProvided) updateData.note = note;
-
   try {
-    const data = await prisma.formBookingRequest.update({
-      where: { id },
-      data: updateData,
-    });
+    const data = await prisma.$transaction(async (transaction) => {
+      const current = await transaction.formBookingRequest.findUnique({
+        where: { id },
+      });
+      if (!current) return null;
+      if (current.status === status && !noteProvided) return current;
+
+      const updateData: Prisma.FormBookingRequestUpdateInput = {};
+      if (current.status !== status) {
+        const history = Array.isArray(current.history) ? current.history : [];
+        updateData.status = status;
+        updateData.history = [
+          ...history,
+          {
+            from: current.status,
+            to: status,
+            changedAt: new Date().toISOString(),
+            changedByUserId: userId ?? "unknown",
+            note: note ?? null,
+          },
+        ];
+      }
+      if (noteProvided) updateData.note = note;
+
+      return transaction.formBookingRequest.update({
+        where: { id },
+        data: updateData,
+      });
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    if (!data) {
+      return res.status(404).json({ error: "Form booking request not found" });
+    }
     return res.json({ data });
   } catch (error) {
+    if (
+      error instanceof Prisma.PrismaClientKnownRequestError &&
+      error.code === "P2034"
+    ) {
+      return res.status(409).json({
+        error: "Form booking status changed concurrently; reload and try again",
+      });
+    }
     if (
       error instanceof Prisma.PrismaClientKnownRequestError &&
       error.code === "P2025"

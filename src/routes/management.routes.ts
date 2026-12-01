@@ -16,6 +16,7 @@ import {
   getDailyReportBySelectedDate,
   getDailyReportFormBySelectedMonthYear,
   getFormBookingRequests,
+  getNewFormBookingCount,
   getKpiForPiercingArtist,
   getListOfBookedAppointmentsByFormId,
   getPaidPayments,
@@ -52,6 +53,7 @@ router.post("/mini-photo", createMiniPhoto);
 router.get("/mini-photo", getAllMiniPhoto);
 router.put("/mini-photo", updateMiniPhoto);
 router.get("/sign-in-customers", getSignInCustomers);
+router.get("/form-bookings/new-count", getNewFormBookingCount);
 router.get("/form-bookings", getFormBookingRequests);
 router.patch("/form-bookings/:id/status", updateFormBookingRequestStatus);
 router.post("/sign-in-customers/search", searchSignInCustomers);
