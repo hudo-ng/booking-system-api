@@ -523,8 +523,13 @@ model FormBookingRequest {
   artist      String
   service     String
   description String
+  status      FormBookingStatus @default(new)
+  note        String?
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
+
+  @@index([createdAt, id])
+  @@index([status, createdAt, id])
 }
 
 model LaserCustomer {
@@ -725,6 +730,14 @@ enum AppointmentStatus {
   pending
   accepted
   declined
+}
+
+enum FormBookingStatus {
+  new
+  pending
+  booked
+  maybe
+  refused
 }
 
 enum DepositStatus {

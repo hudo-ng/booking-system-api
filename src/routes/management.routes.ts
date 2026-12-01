@@ -15,6 +15,7 @@ import {
   getCleanSchedules,
   getDailyReportBySelectedDate,
   getDailyReportFormBySelectedMonthYear,
+  getFormBookingRequests,
   getKpiForPiercingArtist,
   getListOfBookedAppointmentsByFormId,
   getPaidPayments,
@@ -23,6 +24,7 @@ import {
   requestTattooArtistPaymentByUserId,
   returnPaymentRequest,
   searchSignInCustomers,
+  updateFormBookingRequestStatus,
   updateMiniPhoto,
   voidPaymentRequest,
 } from "../controllers/management.controller";
@@ -50,6 +52,8 @@ router.post("/mini-photo", createMiniPhoto);
 router.get("/mini-photo", getAllMiniPhoto);
 router.put("/mini-photo", updateMiniPhoto);
 router.get("/sign-in-customers", getSignInCustomers);
+router.get("/form-bookings", getFormBookingRequests);
+router.patch("/form-bookings/:id/status", updateFormBookingRequestStatus);
 router.post("/sign-in-customers/search", searchSignInCustomers);
 router.get("/booked-appointments", getListOfBookedAppointmentsByFormId);
 router.get(

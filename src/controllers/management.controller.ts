@@ -1,5 +1,5 @@
 import { Response, Request } from "express";
-import { PrismaClient } from "@prisma/client";
+import { FormBookingStatus, Prisma, PrismaClient } from "@prisma/client";
 import bcrypt from "bcrypt";
 import slugify from "slugify";
 import { customAlphabet } from "nanoid";
@@ -10,6 +10,10 @@ import puppeteer from "puppeteer";
 import { normalizeName, normalizePhone } from "../utils/utils";
 import { imageKit } from "../utils/imagekit";
 import { getPiercingPaymentBreakdown } from "../utils/piercingPaymentBreakdown";
+import {
+  buildFormBookingAppointmentWhere,
+  findMatchingFormAppointment,
+} from "../services/formBookingMatcher";
 
 import utc from "dayjs/plugin/utc";
 import timezone from "dayjs/plugin/timezone";
@@ -609,36 +613,8 @@ export const getSignInCustomers = async (req: Request, res: Response) => {
     // ----------------------------------------------------------
     // 3. Match Form Bookings -> Prospective Appointments
     // ----------------------------------------------------------
-    const emails = formBookings
-      .map((b) => b.email?.toLowerCase().trim())
-      .filter(Boolean);
-    const rawPhones = formBookings.map((b) => b.phone).filter(Boolean);
-    const names = formBookings.map((b) => b.name).filter(Boolean);
-
-    const earliestFormDate = formBookings.reduce(
-      (min, b) => (b.createdAt < min ? b.createdAt : min),
-      formBookings[0].createdAt,
-    );
-
-    const matchConditions: any[] = [];
-    if (emails.length) matchConditions.push({ email: { in: emails } });
-    if (rawPhones.length) matchConditions.push({ phone: { in: rawPhones } });
-    if (names.length) matchConditions.push({ customerName: { in: names } });
-
-    names.forEach((name) => {
-      const cleanName = normalizeName(name);
-      if (cleanName && cleanName.length >= 3) {
-        matchConditions.push({
-          email: { contains: cleanName, mode: "insensitive" },
-        });
-      }
-    });
-
     const prospectiveAppointments = await prisma.appointment.findMany({
-      where: {
-        createdAt: { gte: earliestFormDate },
-        OR: matchConditions,
-      },
+      where: buildFormBookingAppointmentWhere(formBookings),
       select: {
         id: true,
         email: true,
@@ -699,25 +675,11 @@ export const getSignInCustomers = async (req: Request, res: Response) => {
         revenue: number;
       }
     >();
-
     const array_of_form_bookings = formBookings.map((booking) => {
-      const bookingEmail = booking.email?.toLowerCase().trim() || "";
-      const bookingPhone = normalizePhone(booking.phone);
-      const bookingName = normalizeName(booking.name);
-
-      const matchingAppt = prospectiveAppointments.find((app) => {
-        if (!app.createdAt || app.createdAt <= booking.createdAt) return false;
-        const appEmail = app.email?.toLowerCase().trim() || "";
-        const appPhone = normalizePhone(app.phone);
-        const appName = normalizeName(app.customerName);
-
-        return (
-          appEmail === bookingEmail ||
-          appPhone === bookingPhone ||
-          appName === bookingName ||
-          (bookingName.length >= 3 && appEmail.includes(bookingName))
-        );
-      });
+      const matchingAppt = findMatchingFormAppointment(
+        booking,
+        prospectiveAppointments,
+      );
 
       let completedVisit: (typeof completedVisits)[0] | null = null;
 
@@ -851,6 +813,146 @@ export const getSignInCustomers = async (req: Request, res: Response) => {
     });
   } catch (error: any) {
     console.error("Get SignInCustomers error:", error);
+    return res.status(500).json({ error: "Internal server error" });
+  }
+};
+
+export const getFormBookingRequests = async (req: Request, res: Response) => {
+  const { status, cursor, limit: limitParam } = req.query;
+
+  if (
+    status !== undefined &&
+    (typeof status !== "string" ||
+      (status !== "all" &&
+        !Object.values(FormBookingStatus).includes(
+          status as FormBookingStatus,
+        )))
+  ) {
+    return res.status(400).json({ error: "Invalid form booking status" });
+  }
+
+  if (cursor !== undefined && typeof cursor !== "string") {
+    return res.status(400).json({ error: "Invalid pagination cursor" });
+  }
+
+  if (limitParam !== undefined && typeof limitParam !== "string") {
+    return res.status(400).json({ error: "Invalid page size" });
+  }
+
+  const parsedLimit = limitParam === undefined ? 100 : Number(limitParam);
+  if (!Number.isInteger(parsedLimit) || parsedLimit < 1) {
+    return res
+      .status(400)
+      .json({ error: "Page size must be a positive integer" });
+  }
+  const limit = Math.min(parsedLimit, 100);
+
+  let pageCursor: { createdAt: Date; id: string } | undefined;
+  if (cursor) {
+    const [timestamp, id, ...extra] = Buffer.from(cursor, "base64url")
+      .toString("utf8")
+      .split("|");
+    const createdAt = new Date(timestamp);
+    if (extra.length > 0 || !id || Number.isNaN(createdAt.getTime())) {
+      return res.status(400).json({ error: "Invalid pagination cursor" });
+    }
+    pageCursor = { createdAt, id };
+  }
+
+  const where: Prisma.FormBookingRequestWhereInput = {};
+  if (status && status !== "all") {
+    where.status = status as FormBookingStatus;
+  }
+  if (pageCursor) {
+    where.OR = [
+      { createdAt: { lt: pageCursor.createdAt } },
+      { createdAt: pageCursor.createdAt, id: { lt: pageCursor.id } },
+    ];
+  }
+
+  try {
+    const rows = await prisma.formBookingRequest.findMany({
+      where,
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: limit + 1,
+    });
+    const hasMore = rows.length > limit;
+    const data = hasMore ? rows.slice(0, limit) : rows;
+    const last = data[data.length - 1];
+    const nextCursor =
+      hasMore && last
+        ? Buffer.from(`${last.createdAt.toISOString()}|${last.id}`).toString(
+            "base64url",
+          )
+        : null;
+
+    return res.json({ data, nextCursor });
+  } catch (error) {
+    console.error("Get form booking requests error:", error);
+    return res.status(500).json({ error: "Internal server error" });
+  }
+};
+
+export const updateFormBookingRequestStatus = async (
+  req: Request,
+  res: Response,
+) => {
+  const { id } = req.params;
+  if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+    return res.status(400).json({ error: "Request body must be an object" });
+  }
+  const body = req.body as { status?: unknown; note?: unknown };
+
+  if (!id) {
+    return res.status(400).json({ error: "Form booking ID is required" });
+  }
+  if (
+    typeof body?.status !== "string" ||
+    !Object.values(FormBookingStatus).includes(
+      body.status as FormBookingStatus,
+    )
+  ) {
+    return res.status(400).json({ error: "Invalid form booking status" });
+  }
+
+  const status = body.status as FormBookingStatus;
+  const noteProvided = Object.prototype.hasOwnProperty.call(body, "note");
+  if (noteProvided && body.note !== null && typeof body.note !== "string") {
+    return res.status(400).json({ error: "Note must be text" });
+  }
+
+  const note =
+    typeof body.note === "string"
+      ? body.note.trim()
+      : body.note === null
+        ? null
+        : undefined;
+  if (
+    ["booked", "maybe", "refused"].includes(status) &&
+    (!noteProvided || !note)
+  ) {
+    return res.status(400).json({
+      error: "A note is required for booked, maybe, or refused statuses",
+    });
+  }
+
+  const updateData: Prisma.FormBookingRequestUpdateInput = { status };
+  if (noteProvided) updateData.note = note;
+
+  try {
+    const data = await prisma.formBookingRequest.update({
+      where: { id },
+      data: updateData,
+    });
+    return res.json({ data });
+  } catch (error) {
+    if (
+      error instanceof Prisma.PrismaClientKnownRequestError &&
+      error.code === "P2025"
+    ) {
+      return res.status(404).json({ error: "Form booking request not found" });
+    }
+    console.error("Update form booking status error:", error);
     return res.status(500).json({ error: "Internal server error" });
   }
 };
