@@ -5,6 +5,9 @@ import Mailgun from "mailgun.js";
 import FormData from "form-data";
 import { SquareClient, SquareEnvironment } from "square";
 import crypto from "crypto";
+import fs from "fs";
+import path from "path";
+import { imageKit } from "../utils/imagekit";
 import { sendSMS } from "../utils/sms";
 
 const prisma = new PrismaClient();
@@ -24,7 +27,125 @@ const mg = new Mailgun(FormData).client({
 const MIN_AMOUNT = 1;
 const MAX_AMOUNT = 10000;
 const CARD_FEE_RATE = 0.035;
+const DISCOUNT_RATE = 0.1;
 const PAYMENT_METHODS = ["Debit/Credit", "Apple Pay", "Cash App Pay"];
+
+const GIFT_CARD_DESIGNS = {
+  CREAM_ASANOHA: {
+    fileName: "cream-asanoha.jpg",
+    label: "Cream Geometry - Asanoha",
+  },
+  BLACK_SEIGAIHA: {
+    fileName: "black-seigaiha.jpg",
+    label: "Black Waves - Seigaiha",
+  },
+} as const;
+
+type GiftCardDesign = keyof typeof GIFT_CARD_DESIGNS;
+
+const giftCardImageUrls = new Map<GiftCardDesign, Promise<string>>();
+
+function isGiftCardDesign(value: unknown): value is GiftCardDesign {
+  return typeof value === "string" && value in GIFT_CARD_DESIGNS;
+}
+
+function normalizeSmsPhone(value: string): string | null {
+  const phone = value.trim();
+  const digits = phone.replace(/\D/g, "");
+  const normalized =
+    phone.startsWith("+")
+      ? `+${digits}`
+      : digits.length === 10
+        ? `+1${digits}`
+        : digits.length === 11 && digits.startsWith("1")
+          ? `+${digits}`
+          : "";
+
+  return /^\+[1-9]\d{7,14}$/.test(normalized) ? normalized : null;
+}
+
+function getGiftCardImageUrl(design: GiftCardDesign): Promise<string> {
+  const cached = giftCardImageUrls.get(design);
+  if (cached) return cached;
+
+  const asset = GIFT_CARD_DESIGNS[design];
+  const imagePath = path.resolve(
+    __dirname,
+    "../../public/gift-cards",
+    asset.fileName,
+  );
+  const upload = Promise.resolve()
+    .then(() =>
+      imageKit.upload({
+        file: fs.readFileSync(imagePath),
+        fileName: asset.fileName,
+        folder: "/gift-cards",
+        useUniqueFileName: false,
+        overwriteFile: true,
+      }),
+    )
+    .then((result) => result.url)
+    .catch((error) => {
+      giftCardImageUrls.delete(design);
+      throw error;
+    });
+
+  giftCardImageUrls.set(design, upload);
+  return upload;
+}
+
+function renderGiftCardEmail(
+  giftCard: {
+    code: string;
+    initialAmount: number;
+    buyerName: string;
+    recipientName: string;
+    giftMessage: string | null;
+  },
+  design: GiftCardDesign,
+  imageUrl: string,
+) {
+  const dark = design === "BLACK_SEIGAIHA";
+  const background = dark ? "#191817" : "#FFF9EC";
+  const textColor = dark ? "#FFF6E7" : "#201D19";
+  const codeBackground = dark ? "#2B2420" : "#EEE0CD";
+  const accent = dark ? "#FF894B" : "#872E1E";
+  const border = dark ? "#534131" : "#AB654F";
+  const artUrl = escapeHtml(imageUrl);
+  const amount = `$${giftCard.initialAmount.toFixed(2)}`;
+  const recipientName = escapeHtml(giftCard.recipientName);
+  const buyerName = escapeHtml(giftCard.buyerName);
+  const giftMessage = giftCard.giftMessage
+    ? `<p style="margin:12px 0;color:${textColor};">"${escapeHtml(giftCard.giftMessage)}"</p>`
+    : "";
+
+  return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#F1ECE2" style="background-color:#F1ECE2;">
+    <tr><td align="center" style="padding:26px 12px;font-family:Arial,Helvetica,sans-serif;">
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:620px;">
+        <tr><td bgcolor="${background}" background="${artUrl}" style="padding:10px;background-color:${background};background-image:url('${artUrl}');background-repeat:no-repeat;background-position:right center;background-size:cover;border-radius:16px;border:1px solid ${border};">
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-radius:10px;border:1px solid ${border};">
+            <tr><td style="padding:16px 15px 0;color:${textColor};">
+              <p style="margin:0 0 11px;font-size:13px;line-height:18px;font-weight:bold;letter-spacing:0.5px;">HYPER INKERS &nbsp;/&nbsp; SAN ANTONIO</p>
+              <h1 style="font-size:30px;line-height:34px;margin:0;font-weight:900;color:${textColor};">E-GIFT CARD</h1>
+              <p style="font-size:49px;line-height:54px;margin:4px 0 15px;font-weight:900;color:${textColor};">${amount}</p>
+              <p style="margin:0 0 12px;color:${textColor};">For ${recipientName} from ${buyerName}</p>
+              ${giftMessage}
+            </td></tr>
+            <tr><td style="padding:0 15px 16px;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="${codeBackground}" style="background-color:${codeBackground};border-radius:8px;">
+                <tr><td style="padding:11px 13px 12px;">
+                  <p style="font-size:12px;line-height:17px;margin:0 0 4px;color:${accent};font-weight:bold;">REDEMPTION CODE</p>
+                  <p style="font-family:'Courier New',monospace;font-size:22px;line-height:28px;margin:0;color:${textColor};font-weight:bold;overflow-wrap:anywhere;word-break:break-word;user-select:text;">${escapeHtml(giftCard.code)}</p>
+                </td></tr>
+              </table>
+              <p style="margin:13px 0 0;color:${textColor};font-size:14px;line-height:20px;">Show this code at checkout. Gift cards do not expire.</p>
+            </td></tr>
+          </table>
+        </td></tr>
+      </table>
+    </td></tr>
+  </table>`;
+}
 
 function removeBigInts(obj: any) {
   return JSON.parse(
@@ -55,57 +176,115 @@ async function generateUniqueCode() {
 async function sendGiftCardNotifications(giftCard: {
   code: string;
   initialAmount: number;
+  discountAmount: number;
   paymentMethod: string;
   buyerName: string;
   buyerEmail: string;
+  buyerPhone: string | null;
+  buyerTransactionalSmsConsent: boolean;
   recipientName: string;
   recipientEmail: string;
-  recipientPhone: string;
+  recipientPhone: string | null;
+  recipientSmsPermissionConfirmed: boolean;
+  cardDesign: string;
   giftMessage: string | null;
 }) {
   const amount = `$${giftCard.initialAmount.toFixed(2)}`;
+  const discount = `$${giftCard.discountAmount.toFixed(2)}`;
+  const discountedSubtotal =
+    Math.round((giftCard.initialAmount - giftCard.discountAmount) * 100) / 100;
+  const convenienceFee =
+    Math.round(discountedSubtotal * CARD_FEE_RATE * 100) / 100;
+  const totalCharged = discountedSubtotal + convenienceFee;
   const buyerName = escapeHtml(giftCard.buyerName);
   const recipientName = escapeHtml(giftCard.recipientName);
   const paymentMethod = escapeHtml(giftCard.paymentMethod);
 
-  // The card is already paid for and saved, so a failed notification must not fail the purchase.
-  const results = await Promise.allSettled([
-    mg.messages.create(process.env.MAILGUN_DOMAIN!, {
+  const notifications: { name: string; task: Promise<unknown> }[] = [
+    { name: "buyer email", task: mg.messages.create(process.env.MAILGUN_DOMAIN!, {
       from: process.env.MAILGUN_FROM!,
       to: giftCard.buyerEmail,
       subject: "You just made someone's day 🎁",
       html: `<p>Hi ${buyerName},</p>
              <p>Thanks for the gift card — ${recipientName} is going to love it! Here's your receipt for the records:</p>
              <ul>
-               <li>Amount: <strong>${amount}</strong></li>
+               <li>Gift card value: <strong>${amount}</strong></li>
+               <li>10% discount: <strong>-${discount}</strong></li>
+               <li>Convenience fee: <strong>$${convenienceFee.toFixed(2)}</strong></li>
+               <li>Total charged: <strong>$${totalCharged.toFixed(2)}</strong></li>
                <li>Recipient: ${recipientName}</li>
                <li>Payment method: ${paymentMethod}</li>
              </ul>
-             <p>We've already sent ${recipientName} their code by email and text, so there's nothing else you need to do.</p>
+             <p>${recipientName} will receive the selected gift card design by email${giftCard.recipientSmsPermissionConfirmed ? " and text" : ""}.</p>
              <p>Thanks for choosing us,<br/>Hyper Inkers</p>`,
-    }),
-    mg.messages.create(process.env.MAILGUN_DOMAIN!, {
-      from: process.env.MAILGUN_FROM!,
-      to: giftCard.recipientEmail,
-      subject: `🎁 ${giftCard.buyerName} just sent you a gift!`,
-      html: `<p>Hey ${recipientName},</p>
-             <p>Good news — ${buyerName} just treated you to a <strong>${amount}</strong> gift card at Hyper Inkers.</p>
-             ${giftCard.giftMessage ? `<p>"${escapeHtml(giftCard.giftMessage)}"</p>` : ""}
-             <p>Your code: <strong>${giftCard.code}</strong></p>
-             <p>Just show this at checkout whenever you're ready — it never expires, so take your time picking out something great.</p>
-             <p>Can't wait to see you,<br/>Hyper Inkers</p>`,
-    }),
-    sendSMS(
-      giftCard.recipientPhone,
-      `🎁 Surprise! ${giftCard.buyerName} just sent you a ${amount} gift card to Hyper Inkers. Code: ${giftCard.code} — flash it at checkout whenever you're ready, no expiration. Enjoy!`,
-    ),
-  ]);
+      text: `Hi ${giftCard.buyerName},\n\nGift card value: ${amount}\n10% discount: -${discount}\nConvenience fee: $${convenienceFee.toFixed(2)}\nTotal charged: $${totalCharged.toFixed(2)}\nRecipient: ${giftCard.recipientName}\nPayment method: ${giftCard.paymentMethod}\n\nThanks for choosing us,\nHyper Inkers`,
+    }) },
+  ];
 
-  results.forEach((r) => {
-    if (r.status === "rejected") {
-      console.error(`Gift card ${giftCard.code} notification failed:`, r.reason);
-    }
+  const imageUrl = getGiftCardImageUrl(giftCard.cardDesign as GiftCardDesign);
+  notifications.push({
+    name: "recipient email",
+    task: imageUrl.then((url) =>
+      mg.messages.create(process.env.MAILGUN_DOMAIN!, {
+        from: process.env.MAILGUN_FROM!,
+        to: giftCard.recipientEmail,
+        subject: `🎁 ${giftCard.buyerName} just sent you a gift!`,
+        html: renderGiftCardEmail(giftCard, giftCard.cardDesign as GiftCardDesign, url),
+        text: `Hey ${giftCard.recipientName},\n\n${giftCard.buyerName} sent you a ${amount} Hyper Inkers gift card.${giftCard.giftMessage ? `\n\n"${giftCard.giftMessage}"` : ""}\n\nYour code: ${giftCard.code}\nShow this code at checkout. Gift cards do not expire.`,
+      }),
+    ),
   });
+
+  if (giftCard.recipientSmsPermissionConfirmed && giftCard.recipientPhone) {
+    notifications.push({
+      name: "recipient MMS",
+      task: imageUrl.then((url) =>
+        sendSMS(
+          giftCard.recipientPhone!,
+          `🎁 ${giftCard.buyerName} sent you a ${amount} Hyper Inkers gift card. Code: ${giftCard.code}. Show it at checkout. Gift cards do not expire. Reply STOP to opt out or HELP for help.`,
+          url,
+        ),
+      ),
+    });
+  }
+
+  if (giftCard.buyerTransactionalSmsConsent && giftCard.buyerPhone) {
+    notifications.push({
+      name: "buyer text",
+      task: sendSMS(
+        giftCard.buyerPhone,
+        `Hyper Inkers: your ${amount} gift card purchase for ${giftCard.recipientName} is confirmed. Reply STOP to opt out or HELP for help.`,
+      ),
+    });
+  }
+
+  // Payment and issuance have completed; notification failures are logged separately.
+  const results = await Promise.allSettled(
+    notifications.map(({ task }) => task),
+  );
+  const delivery = {
+    recipientEmailSent: false,
+    recipientSmsSent: false,
+    buyerEmailSent: false,
+  };
+
+  results.forEach((r, index) => {
+    if (r.status === "rejected") {
+      console.error(
+        `Gift card ${giftCard.code} ${notifications[index].name} failed:`,
+        r.reason,
+      );
+      return;
+    }
+    const sent = r.value !== false;
+    if (notifications[index].name === "buyer email") delivery.buyerEmailSent = sent;
+    if (notifications[index].name === "recipient email")
+      delivery.recipientEmailSent = sent;
+    if (notifications[index].name === "recipient MMS")
+      delivery.recipientSmsSent = sent;
+  });
+
+  return delivery;
 }
 
 // Charges the customer through Square and issues the gift card in one request,
@@ -118,11 +297,19 @@ export const purchaseGiftCard = async (req: Request, res: Response) => {
     buyerName,
     buyerEmail,
     buyerPhone,
+    buyerMarketingSmsConsent,
+    buyerTransactionalSmsConsent,
     recipientName,
     recipientEmail,
     recipientPhone,
+    recipientSmsPermissionConfirmed,
     giftMessage,
+    cardDesign,
+    termsAccepted,
   } = req.body;
+  const hasMarketingSmsConsent = buyerMarketingSmsConsent === true;
+  const hasTransactionalSmsConsent = buyerTransactionalSmsConsent === true;
+  const hasRecipientSmsPermission = recipientSmsPermissionConfirmed === true;
 
   const value = Math.round(Number(amount) * 100) / 100;
   if (!Number.isFinite(value) || value < MIN_AMOUNT || value > MAX_AMOUNT) {
@@ -131,9 +318,13 @@ export const purchaseGiftCard = async (req: Request, res: Response) => {
       message: `Amount must be between $${MIN_AMOUNT} and $${MAX_AMOUNT}`,
     });
   }
-  // The convenience fee is computed here, never taken from the client.
+  const discountedSubtotal =
+    Math.round(value * (1 - DISCOUNT_RATE) * 100) / 100;
+  const discountAmount = Math.round((value - discountedSubtotal) * 100) / 100;
+  const convenienceFee =
+    Math.round(discountedSubtotal * CARD_FEE_RATE * 100) / 100;
   const chargeCents =
-    Math.round(value * 100) + Math.round(value * CARD_FEE_RATE * 100);
+    Math.round(discountedSubtotal * 100) + Math.round(convenienceFee * 100);
 
   if (!sourceId || typeof sourceId !== "string") {
     return res.status(400).json({ success: false, message: "Missing payment token" });
@@ -141,8 +332,75 @@ export const purchaseGiftCard = async (req: Request, res: Response) => {
   if (!PAYMENT_METHODS.includes(paymentMethod)) {
     return res.status(400).json({ success: false, message: "Invalid payment method" });
   }
-  if (!buyerName || !buyerEmail || !recipientName || !recipientEmail || !recipientPhone) {
+  if (!buyerName || !buyerEmail || !recipientName || !recipientEmail) {
     return res.status(400).json({ success: false, message: "Missing required fields" });
+  }
+  if (termsAccepted !== true) {
+    return res.status(400).json({
+      success: false,
+      message: "You must accept the Terms of Service and Privacy Policy.",
+    });
+  }
+  if (!isGiftCardDesign(cardDesign)) {
+    return res.status(400).json({ success: false, message: "Invalid gift card design" });
+  }
+  const normalizedBuyerPhone =
+    typeof buyerPhone === "string" && buyerPhone.trim()
+      ? normalizeSmsPhone(buyerPhone)
+      : null;
+  if (buyerPhone && !normalizedBuyerPhone) {
+    return res.status(400).json({
+      success: false,
+      message: "Enter a valid phone number in international format or a 10-digit US number.",
+    });
+  }
+  if (
+    (hasMarketingSmsConsent || hasTransactionalSmsConsent) &&
+    !normalizedBuyerPhone
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: "Enter your phone number to opt in to text messages.",
+    });
+  }
+  const normalizedRecipientPhone =
+    hasRecipientSmsPermission && typeof recipientPhone === "string"
+      ? normalizeSmsPhone(recipientPhone)
+      : null;
+  if (hasRecipientSmsPermission && !normalizedRecipientPhone) {
+    return res.status(400).json({
+      success: false,
+      message: "Enter a valid recipient phone number to send the gift card by text.",
+    });
+  }
+
+  if (
+    normalizedBuyerPhone &&
+    (hasMarketingSmsConsent || hasTransactionalSmsConsent)
+  ) {
+    const consentedAt = new Date();
+    try {
+      await prisma.smsSubscription.upsert({
+        where: { phone: normalizedBuyerPhone },
+        create: {
+          phone: normalizedBuyerPhone,
+          marketingOptInAt: hasMarketingSmsConsent ? consentedAt : null,
+          transactionalOptInAt: hasTransactionalSmsConsent ? consentedAt : null,
+        },
+        update: {
+          ...(hasMarketingSmsConsent ? { marketingOptInAt: consentedAt } : {}),
+          ...(hasTransactionalSmsConsent
+            ? { transactionalOptInAt: consentedAt }
+            : {}),
+        },
+      });
+    } catch (error) {
+      console.error("Gift card SMS consent could not be saved:", error);
+      return res.status(500).json({
+        success: false,
+        message: "Could not save your text-message preferences. Please try again.",
+      });
+    }
   }
 
   const idempotencyKey = crypto
@@ -182,7 +440,19 @@ export const purchaseGiftCard = async (req: Request, res: Response) => {
       where: { providerPaymentId: payment.id },
     });
     if (existing) {
-      return res.json({ success: true, giftCard: existing });
+      const existingSubtotal =
+        Math.round((existing.initialAmount - existing.discountAmount) * 100) / 100;
+      const existingFee =
+        Math.round(existingSubtotal * CARD_FEE_RATE * 100) / 100;
+      return res.json({
+        success: true,
+        giftCard: existing,
+        purchase: {
+          discountAmount: existing.discountAmount,
+          convenienceFee: existingFee,
+          totalCharged: existingSubtotal + existingFee,
+        },
+      });
     }
 
     const code = await generateUniqueCode();
@@ -206,22 +476,38 @@ export const purchaseGiftCard = async (req: Request, res: Response) => {
           code,
           initialAmount: value,
           balance: value,
+          discountAmount,
+          cardDesign,
           paymentMethod,
           providerPaymentId: payment.id!,
           buyerName,
           buyerEmail,
-          buyerPhone: buyerPhone || null,
+          buyerPhone: normalizedBuyerPhone,
+          buyerMarketingSmsConsent: hasMarketingSmsConsent,
+          buyerTransactionalSmsConsent: hasTransactionalSmsConsent,
+          termsAcceptedAt: new Date(),
           recipientName,
           recipientEmail,
-          recipientPhone,
+          recipientPhone: normalizedRecipientPhone,
+          recipientSmsPermissionConfirmed:
+            hasRecipientSmsPermission && !!normalizedRecipientPhone,
           giftMessage: giftMessage ? String(giftMessage).slice(0, 300) : null,
         },
       });
     });
 
-    await sendGiftCardNotifications(giftCard);
+    const delivery = await sendGiftCardNotifications(giftCard);
 
-    return res.json({ success: true, giftCard });
+    return res.json({
+      success: true,
+      giftCard,
+      delivery,
+      purchase: {
+        discountAmount,
+        convenienceFee,
+        totalCharged: chargeCents / 100,
+      },
+    });
   } catch (error) {
     console.error(
       `Gift card issue failed AFTER Square payment ${payment.id} was charged:`,
@@ -247,12 +533,16 @@ export const getGiftCardByCode = async (req: Request, res: Response) => {
       return res.status(404).json({ success: false, message: "Gift card not found" });
     }
 
-    const { redemptions, ...giftCardFields } = giftCard;
     return res.json({
       success: true,
       giftCard: {
-        ...giftCardFields,
-        redemptions: redemptions.map((r) => ({
+        code: giftCard.code,
+        initialAmount: giftCard.initialAmount,
+        balance: giftCard.balance,
+        status: giftCard.status,
+        recipientName: giftCard.recipientName,
+        createdAt: giftCard.createdAt,
+        redemptions: giftCard.redemptions.map((r) => ({
           id: r.id,
           amount: r.amount,
           balanceAfter: r.balanceAfter,
