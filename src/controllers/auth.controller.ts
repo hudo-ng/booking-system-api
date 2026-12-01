@@ -1319,7 +1319,7 @@ export const verifyAdminPaymentRequest = async (
     });
     // Establish the Dejavoo Transaction Index range
     const startSearchIndex =
-      Number(lastPaymentBeforeCrash?.transactionNumber || 0) + 1;
+      Number(lastPaymentBeforeCrash?.transactionNumber || 0) - 2;
     const endSearchIndex = startSearchIndex + 5;
 
     // 2. Select credentials based on terminal choice
@@ -3672,8 +3672,7 @@ export const generateYenPaystubData = async (req: Request, res: Response) => {
         ),
       },
       dailyLogs: dailyLogs.filter(
-        (d) =>
-          d.subtotal > 0 || d.cash > 0 || d.cashApp > 0 || d.card > 0,
+        (d) => d.subtotal > 0 || d.cash > 0 || d.cashApp > 0 || d.card > 0,
       ),
     });
   } catch (error: any) {
@@ -4548,7 +4547,6 @@ export const generateNicolePaystubData = async (
             jDirect += pJ * 0.6; // 60% Jewelry
             sDirect += pS * 1.0; // 100% Saline
             tips += pT; // 100% Tips
-
           } else if (artist === "yen") {
             jYen += pJ * 0;
             sYen += pS * 0.5; // 50% Saline from Yen
@@ -4679,11 +4677,7 @@ export const generateNicolePaystubData = async (
       stats,
       paymentReconciliation,
       dailyLogs: dailyLogs.filter(
-        (d) =>
-          d.subtotal !== 0 ||
-          d.cash > 0 ||
-          d.cashApp > 0 ||
-          d.card > 0,
+        (d) => d.subtotal !== 0 || d.cash > 0 || d.cashApp > 0 || d.card > 0,
       ),
     });
   } catch (error: any) {
