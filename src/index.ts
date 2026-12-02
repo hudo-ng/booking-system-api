@@ -20,6 +20,7 @@ import giftCardsRouter from "./routes/giftCards.routes";
 import jewelryRouter from "./routes/jewelry.routes";
 import tattooArtistPaystubPrintRoutes from "./routes/tattooArtistPaystubPrint.routes";
 import coursesRoutes from "./routes/courses.routes";
+import tattooQuoteRoutes from "./routes/tattooQuote.routes";
 import { startFormBookingAutoMatchScheduler } from "./jobs/formBookingAutoMatch";
 
 const app = express();
@@ -72,6 +73,7 @@ app.use("/gift-cards", giftCardsRouter);
 app.use("/jewelry", jewelryRouter);
 app.use("/tattoo-artist-paystubs", tattooArtistPaystubPrintRoutes);
 app.use("/courses", coursesRoutes);
+app.use("/tattoo-quote", tattooQuoteRoutes);
 startFormBookingAutoMatchScheduler();
 app.get("/", (req: Request, res: Response) => {
   res.send("Hello from express");

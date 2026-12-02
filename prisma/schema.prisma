@@ -86,6 +86,16 @@ model QuickBonusSetting {
   amount Float
 }
 
+model TattooQuoteSettings {
+  id             String   @id @default("global")
+  styles         Json
+  levels         Json     @default("[]")
+  placements     Json     @default("[]")
+  surchargeBands Json     @default("[{\"id\":\"small\",\"minSize\":1,\"maxSize\":3.5,\"amount\":30},{\"id\":\"medium\",\"minSize\":3.5,\"maxSize\":6.5,\"amount\":50},{\"id\":\"large\",\"minSize\":6.5,\"maxSize\":null,\"amount\":100}]")
+  instructions   String   @default("")
+  updatedAt      DateTime @updatedAt
+}
+
 model CleanSchedule {
   id        String   @id @default(uuid())
   userId    String
