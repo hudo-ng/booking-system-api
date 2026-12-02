@@ -79,6 +79,7 @@ export async function runFormBookingAutoMatch(): Promise<number> {
                   to: FormBookingStatus.booked,
                   changedAt: new Date().toISOString(),
                   changedByUserId: "system",
+                  changedByName: "System",
                   note: `Automatically matched appointment ${appointment.id}.`,
                 },
               ],

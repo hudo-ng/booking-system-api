@@ -878,6 +878,55 @@ export const getFormBookingRequests = async (req: Request, res: Response) => {
     });
     const hasMore = rows.length > limit;
     const data = hasMore ? rows.slice(0, limit) : rows;
+    const historyActorIds = new Set<string>();
+    data.forEach((booking) => {
+      if (!Array.isArray(booking.history)) return;
+      booking.history.forEach((entry) => {
+        if (
+          entry &&
+          typeof entry === "object" &&
+          !Array.isArray(entry) &&
+          typeof entry.changedByUserId === "string" &&
+          entry.changedByUserId !== "system"
+        ) {
+          historyActorIds.add(entry.changedByUserId);
+        }
+      });
+    });
+    const historyActors = historyActorIds.size
+      ? await prisma.user.findMany({
+          where: { id: { in: Array.from(historyActorIds) } },
+          select: { id: true, name: true },
+        })
+      : [];
+    const historyActorNames = new Map(
+      historyActors.map((actor) => [actor.id, actor.name]),
+    );
+    const dataWithActorNames = data.map((booking) => ({
+      ...booking,
+      history: Array.isArray(booking.history)
+        ? booking.history.map((entry) => {
+            if (
+              !entry ||
+              typeof entry !== "object" ||
+              Array.isArray(entry) ||
+              typeof entry.changedByUserId !== "string"
+            ) {
+              return entry;
+            }
+
+            return {
+              ...entry,
+              changedByName:
+                entry.changedByName ??
+                (entry.changedByUserId === "system"
+                  ? "System"
+                  : historyActorNames.get(entry.changedByUserId) ??
+                    "Former or unknown user"),
+            };
+          })
+        : booking.history,
+    }));
     const last = data[data.length - 1];
     const nextCursor =
       hasMore && last
@@ -886,7 +935,7 @@ export const getFormBookingRequests = async (req: Request, res: Response) => {
           )
         : null;
 
-    return res.json({ data, nextCursor });
+    return res.json({ data: dataWithActorNames, nextCursor });
   } catch (error) {
     console.error("Get form booking requests error:", error);
     return res.status(500).json({ error: "Internal server error" });
@@ -895,10 +944,22 @@ export const getFormBookingRequests = async (req: Request, res: Response) => {
 
 export const getNewFormBookingCount = async (_req: Request, res: Response) => {
   try {
-    const count = await prisma.formBookingRequest.count({
-      where: { status: FormBookingStatus.new },
+    const groupedCounts = await prisma.formBookingRequest.groupBy({
+      by: ["status"],
+      _count: { _all: true },
     });
-    return res.json({ count });
+    const counts: Record<FormBookingStatus, number> = {
+      new: 0,
+      pending: 0,
+      booked: 0,
+      maybe: 0,
+      refused: 0,
+    };
+    groupedCounts.forEach(({ status, _count }) => {
+      counts[status] = _count._all;
+    });
+
+    return res.json({ count: counts.new, counts });
   } catch (error) {
     console.error("Get new form booking count error:", error);
     return res.status(500).json({ error: "Internal server error" });
@@ -960,6 +1021,12 @@ export const updateFormBookingRequestStatus = async (
       const updateData: Prisma.FormBookingRequestUpdateInput = {};
       if (current.status !== status) {
         const history = Array.isArray(current.history) ? current.history : [];
+        const actor = userId
+          ? await transaction.user.findUnique({
+              where: { id: userId },
+              select: { name: true },
+            })
+          : null;
         updateData.status = status;
         updateData.history = [
           ...history,
@@ -968,6 +1035,7 @@ export const updateFormBookingRequestStatus = async (
             to: status,
             changedAt: new Date().toISOString(),
             changedByUserId: userId ?? "unknown",
+            changedByName: actor?.name ?? "Unknown user",
             note: note ?? null,
           },
         ];
