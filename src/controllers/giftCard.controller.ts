@@ -9,7 +9,7 @@ import fs from "fs";
 import path from "path";
 import puppeteer from "puppeteer";
 import { imageKit } from "../utils/imagekit";
-import { sendSMS } from "../utils/sms";
+import { sendGiftCardSMS } from "../utils/sms";
 
 const prisma = new PrismaClient();
 
@@ -17,6 +17,10 @@ const squareClient = new SquareClient({
   token: process.env.SQUARE_ACCESS_TOKEN!,
   environment: SquareEnvironment.Production,
 });
+
+type SquarePayment = NonNullable<
+  Awaited<ReturnType<typeof squareClient.payments.create>>["payment"]
+>;
 
 const generateCode = customAlphabet("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", 10);
 
@@ -30,6 +34,10 @@ const MAX_AMOUNT = 10000;
 const CARD_FEE_RATE = 0.035;
 const DISCOUNT_RATE = 0.1;
 const PAYMENT_METHODS = ["Debit/Credit", "Apple Pay", "Cash App Pay"];
+const CASH_IN_STORE_METHOD = "Cash in Store";
+const isLocalGiftCardTestMode =
+  process.env.NODE_ENV === "development" &&
+  process.env.GIFT_CARD_LOCAL_TEST_MODE === "true";
 
 const GIFT_CARD_DESIGNS = {
   CREAM_ASANOHA: {
@@ -276,6 +284,7 @@ async function sendGiftCardNotifications(giftCard: {
   const convenienceFee =
     Math.round(discountedSubtotal * CARD_FEE_RATE * 100) / 100;
   const totalCharged = discountedSubtotal + convenienceFee;
+  const isCashInStore = giftCard.paymentMethod === CASH_IN_STORE_METHOD;
   const buyerName = escapeHtml(giftCard.buyerName);
   const recipientName = escapeHtml(giftCard.recipientName);
   const paymentMethod = escapeHtml(giftCard.paymentMethod);
@@ -284,20 +293,23 @@ async function sendGiftCardNotifications(giftCard: {
     { name: "buyer email", task: mg.messages.create(process.env.MAILGUN_DOMAIN!, {
       from: process.env.MAILGUN_FROM!,
       to: giftCard.buyerEmail,
-      subject: "You just made someone's day 🎁",
+      subject: isCashInStore
+        ? "Your Hyper Inkers gift card order"
+        : "You just made someone's day 🎁",
       html: `<p>Hi ${buyerName},</p>
-             <p>Thanks for the gift card — ${recipientName} is going to love it! Here's your receipt for the records:</p>
+             <p>${isCashInStore ? "Your gift card test order is ready." : `Thanks for the gift card — ${recipientName} is going to love it! Here's your receipt for the records:`}</p>
              <ul>
                <li>Gift card value: <strong>${amount}</strong></li>
                <li>10% discount: <strong>-${discount}</strong></li>
                <li>Convenience fee: <strong>$${convenienceFee.toFixed(2)}</strong></li>
-               <li>Total charged: <strong>$${totalCharged.toFixed(2)}</strong></li>
+               <li>${isCashInStore ? "Amount due in store" : "Total charged"}: <strong>$${totalCharged.toFixed(2)}</strong></li>
                <li>Recipient: ${recipientName}</li>
                <li>Payment method: ${paymentMethod}</li>
              </ul>
+             ${isCashInStore ? "<p>No online payment was taken. Payment is due in store.</p>" : ""}
              <p>${recipientName} will receive the selected gift card design by email${giftCard.recipientSmsPermissionConfirmed ? " and text" : ""}.</p>
              <p>Thanks for choosing us,<br/>Hyper Inkers</p>`,
-      text: `Hi ${giftCard.buyerName},\n\nGift card value: ${amount}\n10% discount: -${discount}\nConvenience fee: $${convenienceFee.toFixed(2)}\nTotal charged: $${totalCharged.toFixed(2)}\nRecipient: ${giftCard.recipientName}\nPayment method: ${giftCard.paymentMethod}\n\nThanks for choosing us,\nHyper Inkers`,
+      text: `Hi ${giftCard.buyerName},\n\nGift card value: ${amount}\n10% discount: -${discount}\nConvenience fee: $${convenienceFee.toFixed(2)}\n${isCashInStore ? "Amount due in store" : "Total charged"}: $${totalCharged.toFixed(2)}\nRecipient: ${giftCard.recipientName}\nPayment method: ${giftCard.paymentMethod}${isCashInStore ? "\nNo online payment was taken. Payment is due in store." : ""}\n\nThanks for choosing us,\nHyper Inkers`,
     }) },
   ];
 
@@ -322,7 +334,7 @@ async function sendGiftCardNotifications(giftCard: {
     notifications.push({
       name: "recipient MMS",
       task: imageUrl.then((url) =>
-        sendSMS(
+        sendGiftCardSMS(
           giftCard.recipientPhone!,
           `🎁 ${giftCard.buyerName} sent you a ${amount} Hyper Inkers gift card. Code: ${giftCard.code}. Show it at checkout. Gift cards do not expire. Reply STOP to opt out or HELP for help.`,
           url,
@@ -334,9 +346,11 @@ async function sendGiftCardNotifications(giftCard: {
   if (giftCard.buyerTransactionalSmsConsent && giftCard.buyerPhone) {
     notifications.push({
       name: "buyer text",
-      task: sendSMS(
+      task: sendGiftCardSMS(
         giftCard.buyerPhone,
-        `Hyper Inkers: your ${amount} gift card purchase for ${giftCard.recipientName} is confirmed. Reply STOP to opt out or HELP for help.`,
+        isCashInStore
+          ? `Hyper Inkers: your gift card test order for ${giftCard.recipientName} is ready. $${totalCharged.toFixed(2)} is due in store; no online payment was taken. Reply STOP to opt out or HELP for help.`
+          : `Hyper Inkers: your ${amount} gift card purchase for ${giftCard.recipientName} is confirmed. Reply STOP to opt out or HELP for help.`,
       ),
     });
   }
@@ -409,10 +423,17 @@ export const purchaseGiftCard = async (req: Request, res: Response) => {
   const chargeCents =
     Math.round(discountedSubtotal * 100) + Math.round(convenienceFee * 100);
 
-  if (!sourceId || typeof sourceId !== "string") {
+  const isCashInStore = paymentMethod === CASH_IN_STORE_METHOD;
+  if (isCashInStore && !isLocalGiftCardTestMode) {
+    return res.status(403).json({
+      success: false,
+      message: "Cash in Store is only available in local gift card test mode.",
+    });
+  }
+  if (!isCashInStore && (!sourceId || typeof sourceId !== "string")) {
     return res.status(400).json({ success: false, message: "Missing payment token" });
   }
-  if (!PAYMENT_METHODS.includes(paymentMethod)) {
+  if (!isCashInStore && !PAYMENT_METHODS.includes(paymentMethod)) {
     return res.status(400).json({ success: false, message: "Invalid payment method" });
   }
   if (!buyerName || !buyerEmail || !recipientName || !recipientEmail) {
@@ -486,42 +507,46 @@ export const purchaseGiftCard = async (req: Request, res: Response) => {
     }
   }
 
-  const idempotencyKey = crypto
-    .createHash("sha256")
-    .update(`giftcard:${sourceId}`)
-    .digest("hex")
-    .slice(0, 45);
+  let payment: SquarePayment | undefined;
+  if (!isCashInStore) {
+    const idempotencyKey = crypto
+      .createHash("sha256")
+      .update(`giftcard:${sourceId}`)
+      .digest("hex")
+      .slice(0, 45);
 
-  let payment;
-  try {
-    const paymentResp = await squareClient.payments.create({
-      idempotencyKey,
-      amountMoney: {
-        amount: BigInt(chargeCents),
-        currency: "USD",
-      },
-      sourceId,
-      locationId: process.env.SQUARE_LOCATION_ID!,
-      note: `E-gift card for ${String(recipientName).slice(0, 100)}`,
-    });
-    payment = paymentResp.payment;
-  } catch (error) {
-    console.error("Gift card Square error:", error);
-    return res.status(402).json({
-      success: false,
-      message: "Payment was declined. You have not been charged.",
-    });
+    try {
+      const paymentResp = await squareClient.payments.create({
+        idempotencyKey,
+        amountMoney: {
+          amount: BigInt(chargeCents),
+          currency: "USD",
+        },
+        sourceId,
+        locationId: process.env.SQUARE_LOCATION_ID!,
+        note: `E-gift card for ${String(recipientName).slice(0, 100)}`,
+      });
+      payment = paymentResp.payment;
+    } catch (error) {
+      console.error("Gift card Square error:", error);
+      return res.status(402).json({
+        success: false,
+        message: "Payment was declined. You have not been charged.",
+      });
+    }
   }
 
-  if (!payment?.id || payment.status !== "COMPLETED") {
+  if (!isCashInStore && (!payment?.id || payment.status !== "COMPLETED")) {
     return res.status(402).json({ success: false, message: "Payment not completed" });
   }
 
   try {
     // A retry with the same token returns the same payment; hand back the card already issued for it.
-    const existing = await prisma.giftCard.findUnique({
-      where: { providerPaymentId: payment.id },
-    });
+    const existing = payment?.id
+      ? await prisma.giftCard.findUnique({
+          where: { providerPaymentId: payment.id },
+        })
+      : null;
     if (existing) {
       const existingSubtotal =
         Math.round((existing.initialAmount - existing.discountAmount) * 100) / 100;
@@ -540,19 +565,21 @@ export const purchaseGiftCard = async (req: Request, res: Response) => {
 
     const code = await generateUniqueCode();
     const giftCard = await prisma.$transaction(async (tx) => {
-      await tx.webPaymentTracking.create({
-        data: {
-          provider: "SQUARE",
-          providerPaymentId: payment.id!,
-          method: paymentMethod,
-          amount: chargeCents / 100,
-          currency: "USD",
-          status: payment.status!,
-          avsStatus: payment.cardDetails?.avsStatus ?? null,
-          cvvStatus: payment.cardDetails?.cvvStatus ?? null,
-          rawResponse: removeBigInts(payment),
-        },
-      });
+      if (payment?.id) {
+        await tx.webPaymentTracking.create({
+          data: {
+            provider: "SQUARE",
+            providerPaymentId: payment.id,
+            method: paymentMethod,
+            amount: chargeCents / 100,
+            currency: "USD",
+            status: payment.status!,
+            avsStatus: payment.cardDetails?.avsStatus ?? null,
+            cvvStatus: payment.cardDetails?.cvvStatus ?? null,
+            rawResponse: removeBigInts(payment),
+          },
+        });
+      }
 
       return tx.giftCard.create({
         data: {
@@ -562,7 +589,7 @@ export const purchaseGiftCard = async (req: Request, res: Response) => {
           discountAmount,
           cardDesign,
           paymentMethod,
-          providerPaymentId: payment.id!,
+          providerPaymentId: payment?.id ?? null,
           buyerName,
           buyerEmail,
           buyerPhone: normalizedBuyerPhone,
@@ -588,19 +615,25 @@ export const purchaseGiftCard = async (req: Request, res: Response) => {
       purchase: {
         discountAmount,
         convenienceFee,
-        totalCharged: chargeCents / 100,
+        totalCharged: isCashInStore ? 0 : chargeCents / 100,
+        amountDueAtStore: isCashInStore ? chargeCents / 100 : 0,
       },
     });
   } catch (error) {
-    console.error(
-      `Gift card issue failed AFTER Square payment ${payment.id} was charged:`,
-      error,
-    );
+    if (payment?.id) {
+      console.error(
+        `Gift card issue failed AFTER Square payment ${payment.id} was charged:`,
+        error,
+      );
+    } else {
+      console.error("Local cash-in-store test gift card issue failed:", error);
+    }
     return res.status(500).json({
       success: false,
-      paymentId: payment.id,
-      message:
-        "Your payment went through but the gift card could not be issued. Please contact us with your payment reference.",
+      ...(payment?.id ? { paymentId: payment.id } : {}),
+      message: payment?.id
+        ? "Your payment went through but the gift card could not be issued. Please contact us with your payment reference."
+        : "The test gift card could not be issued. No online payment was taken.",
     });
   }
 };
