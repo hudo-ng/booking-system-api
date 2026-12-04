@@ -78,10 +78,6 @@ export const requestBooking = async (req: Request, res: Response) => {
     termsAccepted?: boolean;
   };
 
-  if (termsAccepted !== true) {
-    return res.status(400).json({ message: "Terms acceptance is required" });
-  }
-
   const employee = await prisma.user.findUnique({ where: { id: employeeId } });
   if (!employee || employee.role !== "employee") {
     return res.status(404).json({ message: "Employee not found" });
@@ -293,9 +289,7 @@ export const bookWithPayment = async (req: Request, res: Response) => {
       termsAccepted?: boolean;
     };
   };
-  if (!booking || booking.termsAccepted !== true) {
-    return res.status(400).json({ message: "Terms acceptance is required" });
-  }
+
   const asigneePerson = await prisma.user.findFirst({
     where: { slug: booking.slug },
   });
@@ -758,8 +752,7 @@ export const bookWithStorePayment = async (req: Request, res: Response) => {
         emvTSI: terminalPayment?.EMVData?.TSI,
         emvIAD: terminalPayment?.EMVData?.IAD,
         emvARC: terminalPayment?.EMVData?.ARC,
-        hostResponseCode:
-          terminalPayment?.GeneralResponse?.HostResponseCode,
+        hostResponseCode: terminalPayment?.GeneralResponse?.HostResponseCode,
         hostResponseMessage:
           terminalPayment?.GeneralResponse?.HostResponseMessage,
         resultCode: terminalPayment?.GeneralResponse?.ResultCode,
@@ -849,7 +842,11 @@ export const bookWithStorePayment = async (req: Request, res: Response) => {
         try {
           const users = await prisma.user.findMany({
             where: {
-              OR: [{ isOwner: true }, { isAdmin: true }, { is_reception: true }],
+              OR: [
+                { isOwner: true },
+                { isAdmin: true },
+                { is_reception: true },
+              ],
             },
             select: { id: true },
           });
@@ -902,11 +899,9 @@ export const bookWithStorePayment = async (req: Request, res: Response) => {
       "In-store booking payment failed:",
       error.response?.data || error.message,
     );
-    const terminalStatus =
-      error.response?.data?.GeneralResponse?.StatusCode;
+    const terminalStatus = error.response?.data?.GeneralResponse?.StatusCode;
     if (terminalStatus === "2008") {
-      const delay =
-        error.response.data.GeneralResponse.DelayBeforeNextRequest;
+      const delay = error.response.data.GeneralResponse.DelayBeforeNextRequest;
       return res.status(429).json({
         message: `Terminal busy. Please wait ${Math.ceil(delay / 60)} min.`,
       });
