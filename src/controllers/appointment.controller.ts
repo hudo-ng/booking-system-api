@@ -787,6 +787,24 @@ export const editAppointment = async (req: Request, res: Response) => {
     if (endTime !== undefined)
       data.endTime = endTime ? new Date(endTime) : null;
 
+    const existing = await prisma.appointment.findUnique({
+      where: { id },
+      select: {
+        startTime: true,
+      },
+    });
+    if (!existing) {
+      return res.status(404).json({ message: "Appointment not found." });
+    }
+    if (
+      startTime !== undefined &&
+      (startTime ? new Date(startTime).getTime() : null) !==
+        (existing.startTime?.getTime() ?? null)
+    ) {
+      data.appointmentSmsConfirmationSentAt = null;
+      data.appointmentSmsReminderSentAt = null;
+    }
+
     // ✅ Run the update
     const updated = await prisma.appointment.update({
       where: { id },
@@ -1180,6 +1198,13 @@ export const updateAppointmentStatus = async (req: Request, res: Response) => {
   if (status === "accepted") {
     data.startTime = new Date(startTime!);
     data.endTime = new Date(endTime!);
+    if (
+      appt.startTime?.getTime() !== data.startTime.getTime() ||
+      appt.status !== "accepted"
+    ) {
+      data.appointmentSmsConfirmationSentAt = null;
+      data.appointmentSmsReminderSentAt = null;
+    }
   }
 
   const user = await prisma.user.findUnique({
@@ -1255,6 +1280,13 @@ export const updateAppointment = async (req: Request, res: Response) => {
         startTime: newStart,
         endTime: newEnd,
         status,
+        ...(appointment.startTime?.getTime() !== newStart.getTime() ||
+        (appointment.status !== "accepted" && status === "accepted")
+          ? {
+              appointmentSmsConfirmationSentAt: null,
+              appointmentSmsReminderSentAt: null,
+            }
+          : {}),
       },
       include: {
         employee: { select: { id: true, name: true, phone_number: true } },
@@ -1574,6 +1606,13 @@ export const editRecurringAppointments = async (
           detail: detail ?? appt.detail,
           startTime: startTime ? new Date(startTime) : appt.startTime,
           endTime: endTime ? new Date(endTime) : appt.endTime,
+          ...(startTime &&
+          new Date(startTime).getTime() !== appt.startTime?.getTime()
+            ? {
+                appointmentSmsConfirmationSentAt: null,
+                appointmentSmsReminderSentAt: null,
+              }
+            : {}),
           isException: updateAll !== "true",
         },
       });

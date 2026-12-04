@@ -32,6 +32,7 @@ type QuoteSettings = {
   instructions: string;
 };
 type ChatMessage = { role: "user" | "assistant"; content: string };
+type EncodedQuoteImage = { mimeType: string; base64: string };
 type PricingKey = "linear" | "linearShading" | "color";
 type PricePair = [number, number];
 
@@ -191,6 +192,15 @@ const DEFAULT_SETTINGS: QuoteSettings = {
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
+
+const parseQuoteImage = (value: unknown): EncodedQuoteImage | null => {
+  if (typeof value !== "string" || value.length > 4_000_000) return null;
+  const match =
+    /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/]+={0,2})$/.exec(
+      value,
+    );
+  return match ? { mimeType: match[1], base64: match[2] } : null;
+};
 
 const isValidId = (value: unknown): value is string =>
   typeof value === "string" &&
@@ -475,6 +485,28 @@ const getSettings = async (): Promise<QuoteSettings> => {
   return saved ? parsePersistedSettings(saved) : DEFAULT_SETTINGS;
 };
 
+const interpolatePrice = (
+  prices: Record<string, PriceRange>,
+  size: number,
+  bound: keyof PriceRange,
+): number | null => {
+  if (size <= 1) return prices["1"]?.[bound] ?? null;
+  if (size <= 10) {
+    const lower = Math.floor(size);
+    const upper = Math.ceil(size);
+    const weight = size - lower;
+    const lowerPrice = prices[String(lower)]?.[bound];
+    const upperPrice = prices[String(upper)]?.[bound];
+    if (lowerPrice === undefined || upperPrice === undefined) return null;
+    return lowerPrice + (upperPrice - lowerPrice) * weight;
+  }
+
+  const lastPrice = prices["10"]?.[bound];
+  const previousPrice = prices["9"]?.[bound];
+  if (lastPrice === undefined || previousPrice === undefined) return null;
+  return lastPrice + (lastPrice - previousPrice) * (size - 10);
+};
+
 const getUserId = (req: Request): string | null => {
   const userId = (req as Request & { user?: { userId?: string } }).user
     ?.userId;
@@ -584,11 +616,22 @@ export const chatAboutQuote = async (req: Request, res: Response) => {
         !isRecord(entry) ||
         (entry.role !== "user" && entry.role !== "assistant") ||
         typeof entry.content !== "string" ||
-        entry.content.length > 1000
+        entry.content.length > 2000
       ) {
         return res.status(400).json({ message: "Chat history is invalid" });
       }
       history.push({ role: entry.role, content: entry.content });
+    }
+  }
+
+  let image: EncodedQuoteImage | null = null;
+  if (body.imageDataUrl !== undefined) {
+    image = parseQuoteImage(body.imageDataUrl);
+    if (!image) {
+      return res.status(400).json({
+        message:
+          "Reference image must be a JPEG, PNG, or WebP data URL no larger than 4 MB",
+      });
     }
   }
 
@@ -609,11 +652,24 @@ export const chatAboutQuote = async (req: Request, res: Response) => {
         ? `Owner-provided studio guidance: ${settings.instructions}`
         : "",
       "Answer employee questions about the quote process briefly and clearly.",
-      "Do not invent or calculate a price. The app calculates the final estimate from the employee's selected style, complexity, placement, and size.",
-      "Do not claim that a quote is final until the app displays its estimate.",
+      "When a reference image is attached, inspect it and answer the user's visual question using the owner-provided studio guidance. Describe visible design features and be clear when a detail or percentage is uncertain.",
+      "Follow approved owner guidance, including explicit visual rules that affect a price. This photo-review step must not estimate a price yet. Use any confirmed physical dimensions provided, and do not ask for size again.",
+      "Do not claim that a quote is final; any amount produced by the estimate step is a studio estimate.",
     ]
       .filter(Boolean)
       .join("\n");
+    const userContent = image
+      ? [
+          { type: "text", text: body.message.trim() },
+          {
+            type: "image_url",
+            image_url: {
+              url: `data:${image.mimeType};base64,${image.base64}`,
+              detail: "high",
+            },
+          },
+        ]
+      : body.message.trim();
 
     const response = await fetch("https://api.openai.com/v1/chat/completions", {
       method: "POST",
@@ -626,7 +682,7 @@ export const chatAboutQuote = async (req: Request, res: Response) => {
         messages: [
           { role: "system", content: instructions },
           ...history.slice(-12),
-          { role: "user", content: body.message.trim() },
+          { role: "user", content: userContent },
         ],
         max_tokens: 300,
         temperature: 0.3,
@@ -655,6 +711,347 @@ export const chatAboutQuote = async (req: Request, res: Response) => {
     console.error("Tattoo quote AI request failed:", error);
     res.status(502).json({
       message: "The AI assistant is temporarily unavailable. Please retry.",
+    });
+  }
+};
+
+export const estimateTattooQuote = async (req: Request, res: Response) => {
+  if (!config.openAiApiKey) {
+    return res.status(503).json({
+      message: "OpenAI is not configured. Add OPENAI_API_KEY to the API .env.",
+    });
+  }
+
+  const body = isRecord(req.body) ? req.body : {};
+  if (
+    !isValidId(body.styleId) ||
+    !isValidId(body.levelId) ||
+    !isValidId(body.categoryId) ||
+    !isValidId(body.placementId) ||
+    typeof body.widthInches !== "number" ||
+    !Number.isFinite(body.widthInches) ||
+    body.widthInches <= 0 ||
+    body.widthInches > 100 ||
+    typeof body.heightInches !== "number" ||
+    !Number.isFinite(body.heightInches) ||
+    body.heightInches <= 0 ||
+    body.heightInches > 100 ||
+    typeof body.visualAnalysis !== "string" ||
+    body.visualAnalysis.trim().length === 0 ||
+    body.visualAnalysis.length > 5000
+  ) {
+    return res.status(400).json({ message: "Quote estimate details are invalid" });
+  }
+
+  const history: ChatMessage[] = [];
+  if (body.history !== undefined) {
+    if (!Array.isArray(body.history) || body.history.length > 30) {
+      return res.status(400).json({ message: "Chat history is invalid" });
+    }
+    for (const entry of body.history) {
+      if (
+        !isRecord(entry) ||
+        (entry.role !== "user" && entry.role !== "assistant") ||
+        typeof entry.content !== "string" ||
+        entry.content.length > 2000
+      ) {
+        return res.status(400).json({ message: "Chat history is invalid" });
+      }
+      history.push({ role: entry.role, content: entry.content });
+    }
+  }
+
+  try {
+    const settings = await getSettings();
+    const style = settings.styles.find((item) => item.id === body.styleId);
+    const level = settings.levels.find((item) => item.id === body.levelId);
+    const category = settings.placements.find(
+      (item) => item.id === body.categoryId,
+    );
+    const placement = category?.locations.find(
+      (item) => item.id === body.placementId,
+    );
+    const priceRows = style?.prices[body.levelId];
+    if (!style || !level || !category || !placement || !priceRows) {
+      return res.status(400).json({
+        message: "The selected style, complexity, or placement is unavailable",
+      });
+    }
+
+    const size = (body.widthInches + body.heightInches) / 2;
+    const baseMin = interpolatePrice(priceRows, size, "min");
+    const baseMax = interpolatePrice(priceRows, size, "max");
+    if (baseMin === null || baseMax === null || baseMax < baseMin) {
+      console.error("Tattoo quote baseline prices are invalid:", {
+        styleId: style.id,
+        levelId: level.id,
+        size,
+      });
+      return res.status(500).json({ message: "Studio pricing is unavailable" });
+    }
+    const surchargeBand = placement.isExtra
+      ? settings.surchargeBands.find(
+          (band) =>
+            size >= band.minSize &&
+            (band.maxSize === null || size < band.maxSize),
+        )
+      : undefined;
+    const surcharge = surchargeBand?.amount ?? 0;
+    const baselineMin = baseMin + surcharge;
+    const baselineMax = baseMax + surcharge;
+    const systemPrompt = [
+      "You are the tattoo studio's AI quote estimator. Produce a proposed studio estimate using the approved owner guidance, selected quote details, visual analysis, and saved studio pricing baseline.",
+      `Approved owner guidance: ${settings.instructions || "(none)"}`,
+      "Use the baseline as the starting point, then apply any relevant explicit approved owner rules, including visual conditions such as color coverage or lettering. An applicable owner rule may override the baseline. Do not invent studio rules or claim visual measurements are certain when the image does not support them.",
+      "Return a concise conversational explanation of the estimate factors without writing a dollar amount in reply; the min and max fields supply the displayed price. If the owner rule or available evidence supports one exact amount, return that amount for both min and max. Otherwise return a reasonable price range consistent with the baseline and approved guidance.",
+      'Return only a JSON object with exactly three fields: "reply" (string), "min" (non-negative whole-dollar number), and "max" (whole-dollar number greater than or equal to min).',
+    ].join("\n");
+    const estimateDetails = [
+      `Selected style: ${style.name}. Selected complexity: ${level.name}. Selected placement: ${category.name} — ${placement.name}.`,
+      `Confirmed physical size: ${body.widthInches} inches wide × ${body.heightInches} inches high; average dimension ${size.toFixed(2)} inches.`,
+      `Saved pricing table baseline for this size: $${baselineMin.toFixed(2)}–$${baselineMax.toFixed(2)} (includes a $${surcharge.toFixed(2)} placement surcharge).`,
+      `AI visual analysis of the uploaded reference: ${body.visualAnalysis.trim()}`,
+      "Give the AI-supported studio estimate now. Respect the approved guidance and return the required JSON.",
+    ].join("\n");
+
+    const response = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${config.openAiApiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: config.openAiModel,
+        messages: [
+          { role: "system", content: systemPrompt },
+          ...history.slice(-12),
+          { role: "user", content: estimateDetails },
+        ],
+        response_format: { type: "json_object" },
+        max_tokens: 500,
+        temperature: 0.2,
+      }),
+    });
+
+    if (!response.ok) {
+      console.error("OpenAI tattoo quote estimate failed:", response.status);
+      return res.status(502).json({
+        message: "The AI estimate could not be created. Please retry.",
+      });
+    }
+
+    const result = (await response.json()) as {
+      choices?: { message?: { content?: string | null } }[];
+    };
+    const content = result.choices?.[0]?.message?.content?.trim();
+    if (!content) {
+      return res
+        .status(502)
+        .json({ message: "The AI estimate returned an empty response." });
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(content);
+    } catch (error) {
+      console.error("OpenAI returned invalid tattoo quote estimate JSON:", error);
+      return res
+        .status(502)
+        .json({ message: "The AI estimate returned an invalid response." });
+    }
+    if (
+      !isRecord(parsed) ||
+      typeof parsed.reply !== "string" ||
+      parsed.reply.trim().length === 0 ||
+      parsed.reply.length > 2000 ||
+      typeof parsed.min !== "number" ||
+      !Number.isFinite(parsed.min) ||
+      parsed.min < 0 ||
+      parsed.min > 1_000_000 ||
+      typeof parsed.max !== "number" ||
+      !Number.isFinite(parsed.max) ||
+      parsed.max < parsed.min ||
+      parsed.max > 1_000_000
+    ) {
+      return res
+        .status(502)
+        .json({ message: "The AI estimate returned invalid pricing." });
+    }
+
+    res.json({
+      reply: parsed.reply.trim(),
+      min: Math.round(parsed.min),
+      max: Math.round(parsed.max),
+    });
+  } catch (error) {
+    console.error("Tattoo quote estimate request failed:", error);
+    res.status(502).json({
+      message: "The AI estimate is temporarily unavailable. Please retry.",
+    });
+  }
+};
+
+export const trainTattooQuoteAssistant = async (
+  req: Request,
+  res: Response,
+) => {
+  const userId = getUserId(req);
+  if (!userId) return res.status(401).json({ message: "Unauthorized" });
+
+  try {
+    if (!(await isOwner(userId))) {
+      return res.status(403).json({ message: "Owner access required" });
+    }
+  } catch (error) {
+    console.error("Failed to verify tattoo quote training owner:", error);
+    return res.status(500).json({ message: "Could not verify owner access" });
+  }
+
+  if (!config.openAiApiKey) {
+    return res.status(503).json({
+      message: "OpenAI is not configured. Add OPENAI_API_KEY to the API .env.",
+    });
+  }
+
+  const body = isRecord(req.body) ? req.body : {};
+  if (
+    typeof body.message !== "string" ||
+    body.message.trim().length === 0 ||
+    body.message.length > 1000
+  ) {
+    return res
+      .status(400)
+      .json({ message: "Message must be between 1 and 1000 characters" });
+  }
+
+  const history: ChatMessage[] = [];
+  if (body.history !== undefined) {
+    if (!Array.isArray(body.history) || body.history.length > 30) {
+      return res.status(400).json({ message: "Chat history is invalid" });
+    }
+    for (const entry of body.history) {
+      if (
+        !isRecord(entry) ||
+        (entry.role !== "user" && entry.role !== "assistant") ||
+        typeof entry.content !== "string" ||
+        entry.content.length > 2000
+      ) {
+        return res.status(400).json({ message: "Chat history is invalid" });
+      }
+      history.push({ role: entry.role, content: entry.content });
+    }
+  }
+
+  let image: EncodedQuoteImage | null = null;
+  if (body.imageDataUrl !== undefined) {
+    image = parseQuoteImage(body.imageDataUrl);
+    if (!image) {
+      return res.status(400).json({
+        message:
+          "Training image must be a JPEG, PNG, or WebP data URL no larger than 4 MB",
+      });
+    }
+  }
+
+  try {
+    const settings = await getSettings();
+    const systemPrompt = [
+      "You are a conversational training assistant for the owner of a tattoo studio.",
+      "Help the owner express reusable preferences for the studio's tattoo quote assistant.",
+      `Current studio instructions: ${settings.instructions || "(none)"}`,
+      `Available tattoo styles: ${settings.styles.map((style) => style.name).join(", ")}.`,
+      `Complexity levels: ${settings.levels.map((level) => level.name).join(", ")}.`,
+      "Ask a brief clarifying question when the owner's preference is ambiguous.",
+      "Do not change or save quote settings or invent owner preferences.",
+      "When given a tattoo image, apply the current studio instructions to visible design characteristics, explain any relevant match, and state uncertainty; do not infer physical size from the image.",
+      "Return only a JSON object with exactly two fields: reply (a concise conversational response string) and proposedInstruction (a concise reusable studio instruction string, or null).",
+      "Set proposedInstruction only when the owner has stated a clear, reusable preference. Ground it in the owner's explicit direction, not your assumptions.",
+      "When the owner explicitly gives a price rule or visual pricing condition, preserve it accurately in proposedInstruction; do not invent amounts or thresholds, and ask for clarification when the rule is ambiguous.",
+    ].join("\n");
+    const userContent = image
+      ? [
+          { type: "text", text: body.message.trim() },
+          {
+            type: "image_url",
+            image_url: {
+              url: `data:${image.mimeType};base64,${image.base64}`,
+              detail: "high",
+            },
+          },
+        ]
+      : body.message.trim();
+
+    const response = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${config.openAiApiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: config.openAiModel,
+        messages: [
+          { role: "system", content: systemPrompt },
+          ...history.slice(-12),
+          { role: "user", content: userContent },
+        ],
+        response_format: { type: "json_object" },
+        max_tokens: 500,
+        temperature: 0.3,
+      }),
+    });
+
+    if (!response.ok) {
+      console.error("OpenAI tattoo quote training failed:", response.status);
+      return res.status(502).json({
+        message: "The training assistant could not respond. Please retry.",
+      });
+    }
+
+    const result = (await response.json()) as {
+      choices?: { message?: { content?: string | null } }[];
+    };
+    const content = result.choices?.[0]?.message?.content?.trim();
+    if (!content) {
+      return res.status(502).json({
+        message: "The training assistant returned an empty reply.",
+      });
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(content);
+    } catch (error) {
+      console.error("OpenAI returned invalid tattoo quote training JSON:", error);
+      return res.status(502).json({
+        message: "The training assistant returned an invalid response.",
+      });
+    }
+    if (
+      !isRecord(parsed) ||
+      typeof parsed.reply !== "string" ||
+      parsed.reply.trim().length === 0 ||
+      parsed.reply.length > 2000 ||
+      (parsed.proposedInstruction !== null &&
+        (typeof parsed.proposedInstruction !== "string" ||
+          parsed.proposedInstruction.length > 1000))
+    ) {
+      return res.status(502).json({
+        message: "The training assistant returned an invalid response.",
+      });
+    }
+
+    res.json({
+      reply: parsed.reply.trim(),
+      proposedInstruction:
+        typeof parsed.proposedInstruction === "string" &&
+        parsed.proposedInstruction.trim()
+          ? parsed.proposedInstruction.trim()
+          : null,
+    });
+  } catch (error) {
+    console.error("Tattoo quote training AI request failed:", error);
+    res.status(502).json({
+      message: "The training assistant is temporarily unavailable. Please retry.",
     });
   }
 };

@@ -137,6 +137,9 @@ model Appointment {
   updatedAt              DateTime                @default(now()) @updatedAt
   source_booking         String?
   lastReminderSentAt     DateTime?
+  termsAcceptedAt        DateTime?
+  appointmentSmsConfirmationSentAt DateTime?
+  appointmentSmsReminderSentAt DateTime?
   is_refunded            Boolean                 @default(false)
   deletedAt              DateTime?
   assignedBy             User?                   @relation("AssignedBy", fields: [assignedById], references: [id])

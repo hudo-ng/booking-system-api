@@ -22,10 +22,16 @@ import tattooArtistPaystubPrintRoutes from "./routes/tattooArtistPaystubPrint.ro
 import coursesRoutes from "./routes/courses.routes";
 import tattooQuoteRoutes from "./routes/tattooQuote.routes";
 import { startFormBookingAutoMatchScheduler } from "./jobs/formBookingAutoMatch";
+import { startAppointmentSmsReminderScheduler } from "./jobs/appointmentSmsReminders";
 
 const app = express();
 
 app.use(cors());
+app.use("/tattoo-quote/chat", express.json({ limit: "5mb" }));
+app.use(
+  "/tattoo-quote/training-chat",
+  express.json({ limit: "5mb" }),
+);
 app.use(express.json());
 
 app.use((req: Request, res: Response, next) => {
@@ -75,6 +81,7 @@ app.use("/tattoo-artist-paystubs", tattooArtistPaystubPrintRoutes);
 app.use("/courses", coursesRoutes);
 app.use("/tattoo-quote", tattooQuoteRoutes);
 startFormBookingAutoMatchScheduler();
+startAppointmentSmsReminderScheduler();
 app.get("/", (req: Request, res: Response) => {
   res.send("Hello from express");
 });

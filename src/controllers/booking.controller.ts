@@ -57,6 +57,7 @@ export const requestBooking = async (req: Request, res: Response) => {
     extra_deposite_category,
     deposit_category,
     slug,
+    termsAccepted,
   } = req.body as {
     date: string;
     startTime: string;
@@ -74,7 +75,12 @@ export const requestBooking = async (req: Request, res: Response) => {
     extra_deposite_category: string;
     deposit_category: string;
     slug?: string;
+    termsAccepted?: boolean;
   };
+
+  if (termsAccepted !== true) {
+    return res.status(400).json({ message: "Terms acceptance is required" });
+  }
 
   const employee = await prisma.user.findUnique({ where: { id: employeeId } });
   if (!employee || employee.role !== "employee") {
@@ -167,6 +173,7 @@ export const requestBooking = async (req: Request, res: Response) => {
           address: address || null,
           paidWith: paidWith || null,
           source_booking: "web",
+          termsAcceptedAt: new Date(),
           deposit_category: deposit_category ?? "",
           extra_deposit_category: extra_deposite_category ?? "",
           deposit_amount: deposit_amount,
@@ -283,8 +290,12 @@ export const bookWithPayment = async (req: Request, res: Response) => {
       deposit_amount: number;
       quote_amount: number;
       slug?: string;
+      termsAccepted?: boolean;
     };
   };
+  if (!booking || booking.termsAccepted !== true) {
+    return res.status(400).json({ message: "Terms acceptance is required" });
+  }
   const asigneePerson = await prisma.user.findFirst({
     where: { slug: booking.slug },
   });
@@ -306,6 +317,7 @@ export const bookWithPayment = async (req: Request, res: Response) => {
     attachments,
     deposit_amount,
     quote_amount,
+    termsAccepted,
   } = booking;
 
   const employee = await prisma.user.findUnique({ where: { id: employeeId } });
@@ -453,6 +465,7 @@ export const bookWithPayment = async (req: Request, res: Response) => {
           extra_deposit_category: `${method}:${safePayment.id}`,
           deposit_status: "accepted",
           source_booking: "web",
+          termsAcceptedAt: new Date(),
           ...(assigneeId ? { assignedById: assigneeId } : {}),
         },
       });
