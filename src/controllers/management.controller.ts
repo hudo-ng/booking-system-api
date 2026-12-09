@@ -1279,20 +1279,7 @@ export const requestTattooArtistPaymentByUserId = async (
     const artistName = user.name;
     const commRate = user.commission_service ?? 0.1;
 
-    // 2. Get Booked Appointment IDs for Booking Fee logic (0.5%)
-    const bookedAppointments = await prisma.appointment.findMany({
-      where: {
-        assignedBy: {
-          is: {
-            position: "receptionist",
-          },
-        },
-      },
-      select: { id: true },
-    });
-    const bookedIds = bookedAppointments.map((a) => a.id);
-
-    // 3. Setup Date Loop
+    // 2. Setup Date Range
     const fromDate = dayjs(start_date);
     const toDate = dayjs(end_date);
     if (!fromDate.isValid() || !toDate.isValid() || fromDate.isAfter(toDate)) {
@@ -1311,22 +1298,49 @@ export const requestTattooArtistPaymentByUserId = async (
       cashActivityCount: number;
       cardActivityCount: number;
     }> = [];
+    const bookingFeeCandidates: {
+      date: string;
+      customer: string;
+      volume: number;
+      appointmentId: string;
+    }[] = [];
 
-    let cursor = fromDate;
+    const dates: { date: dayjs.Dayjs; formattedDate: string }[] = [];
+    for (
+      let cursor = fromDate;
+      cursor.isBefore(toDate) || cursor.isSame(toDate, "day");
+      cursor = cursor.add(1, "day")
+    ) {
+      dates.push({
+        date: cursor,
+        formattedDate: cursor.format("MMDDYYYY"),
+      });
+    }
 
-    // 4. Fetch and Process Data
-    while (cursor.isBefore(toDate) || cursor.isSame(toDate, "day")) {
-      const formattedDate = cursor.format("MMDDYYYY");
+    // Fetch multiple days concurrently without overwhelming the external API.
+    const dateBatchSize = 5;
+    for (let offset = 0; offset < dates.length; offset += dateBatchSize) {
+      const batch = dates.slice(offset, offset + dateBatchSize);
+      const batchResults = await Promise.all(
+        batch.map(async ({ date, formattedDate }) => {
+          try {
+            const response = await axios.post(
+              "https://hyperinkersform.com/api/fetching",
+              { endDate: formattedDate },
+              { timeout: 30000 },
+            );
+            return { date, formattedDate, items: response.data?.data || [] };
+          } catch (error) {
+            console.error(
+              `Error fetching artist payments for ${formattedDate}:`,
+              error,
+            );
+            throw error;
+          }
+        }),
+      );
 
-      try {
-        // Fetch from External API
-        const response = await axios.post(
-          "https://hyperinkersform.com/api/fetching",
-          { endDate: formattedDate },
-        );
-
-        const items = response.data?.data || [];
-
+      for (const { date, items } of batchResults) {
         // Filter for this specific artist
         const artistItems = items.filter(
           (i: any) =>
@@ -1360,7 +1374,7 @@ export const requestTattooArtistPaymentByUserId = async (
           dayDeposit += deposit;
           dayTips += tip;
           receiptRows.push({
-            date: cursor.format("MMM DD, YYYY"),
+            date: date.format("MMM DD, YYYY"),
             name: customerName,
             deposit,
             depositCategory,
@@ -1371,12 +1385,12 @@ export const requestTattooArtistPaymentByUserId = async (
           });
 
           // Check for Booking Fee (0.5%)
-          if (bookedIds.includes(i.appointment_id)) {
-            bookingFeeDetails.push({
-              date: cursor.format("MMM DD, YYYY"),
+          if (typeof i?.appointment_id === "string" && i.appointment_id) {
+            bookingFeeCandidates.push({
+              date: date.format("MMM DD, YYYY"),
               customer: customerName,
-              volume: volume,
-              fee: volume * 0.005,
+              volume,
+              appointmentId: i.appointment_id,
             });
           }
         });
@@ -1384,24 +1398,51 @@ export const requestTattooArtistPaymentByUserId = async (
         const dailyComm = (dayPaidMoney + dayDeposit) * commRate;
 
         dailyLogs.push({
-          date: cursor.format("MMM DD, YYYY"),
+          date: date.format("MMM DD, YYYY"),
           paidMoney: dayPaidMoney,
           deposit: dayDeposit,
           commission: dailyComm,
           tips: dayTips,
           subtotal: dailyComm + dayTips,
         });
-      } catch (err) {
-        console.error(`Error fetching artist payments for ${formattedDate}:`, err);
-        throw err;
       }
 
-      // Add a small delay to prevent rate limiting during the loop
-      await delay(200);
-      cursor = cursor.add(1, "day");
+      if (offset + dateBatchSize < dates.length) {
+        await delay(200);
+      }
     }
 
-    // 5. Calculate Totals
+    const appointmentIds = Array.from(
+      new Set(bookingFeeCandidates.map((candidate) => candidate.appointmentId)),
+    );
+    if (appointmentIds.length > 0) {
+      const bookedAppointments = await prisma.appointment.findMany({
+        where: {
+          id: { in: appointmentIds },
+          assignedBy: {
+            is: {
+              position: "receptionist",
+            },
+          },
+        },
+        select: { id: true },
+      });
+      const bookedIds = new Set(
+        bookedAppointments.map((appointment) => appointment.id),
+      );
+      for (const candidate of bookingFeeCandidates) {
+        if (bookedIds.has(candidate.appointmentId)) {
+          bookingFeeDetails.push({
+            date: candidate.date,
+            customer: candidate.customer,
+            volume: candidate.volume,
+            fee: candidate.volume * 0.005,
+          });
+        }
+      }
+    }
+
+    // 3. Calculate Totals
     const totalVolume = dailyLogs.reduce(
       (acc, d) => acc + d.paidMoney + d.deposit,
       0,
