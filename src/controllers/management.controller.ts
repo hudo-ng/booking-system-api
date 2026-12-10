@@ -1939,6 +1939,156 @@ const getTerminalCredentials = (deviceNumber: string) => {
   };
 };
 
+export const getDejavooTrackingReport = async (
+  req: Request,
+  res: Response,
+) => {
+  try {
+    const { userId } = (req as any).user as { userId?: string };
+    if (!userId) return res.status(401).json({ error: "Unauthorized" });
+
+    const currentUser = await prisma.user.findUnique({ where: { id: userId } });
+    if (!currentUser) return res.status(404).json({ error: "User not found" });
+    if (currentUser.isOwner !== true) {
+      return res.status(403).json({ error: "Access denied. Owners only." });
+    }
+
+    const { start_date, end_date } = req.query;
+    const texasTimezone = "America/Chicago";
+    const isValidDate = (value: unknown): value is string => {
+      if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+        return false;
+      }
+      const parsed = dayjs.tz(value, texasTimezone);
+      return parsed.isValid() && parsed.format("YYYY-MM-DD") === value;
+    };
+
+    if (!isValidDate(start_date) || !isValidDate(end_date)) {
+      return res.status(400).json({
+        success: false,
+        error: "start_date and end_date must be valid YYYY-MM-DD dates.",
+      });
+    }
+
+    const startDay = dayjs.tz(start_date, texasTimezone).startOf("day");
+    const endDay = dayjs.tz(end_date, texasTimezone).startOf("day");
+    if (startDay.isAfter(endDay)) {
+      return res.status(400).json({
+        success: false,
+        error: "start_date must be on or before end_date.",
+      });
+    }
+
+    const where: Prisma.TrackingPaymentWhereInput = {
+      createdAt: {
+        gte: startDay.toDate(),
+        lt: endDay.add(1, "day").toDate(),
+      },
+      statusCode: "0000",
+      voided: false,
+      NOT: {
+        transactionType: { contains: "return", mode: "insensitive" },
+      },
+    };
+    const sums = {
+      amount: true as const,
+      tipAmount: true as const,
+      feeAmount: true as const,
+      taxAmount: true as const,
+      totalAmount: true as const,
+    };
+
+    const [totals, terminalGroups, artistGroups] = await Promise.all([
+      prisma.trackingPayment.aggregate({
+        where,
+        _count: { _all: true as const },
+        _sum: sums,
+      }),
+      prisma.trackingPayment.groupBy({
+        by: ["device_number"],
+        where,
+        _count: { _all: true as const },
+        _sum: sums,
+      }),
+      prisma.trackingPayment.groupBy({
+        by: ["artist"],
+        where,
+        _count: { _all: true as const },
+        _sum: sums,
+      }),
+    ]);
+
+    type PaymentSums = {
+      amount: number | null;
+      tipAmount: number | null;
+      feeAmount: number | null;
+      taxAmount: number | null;
+      totalAmount: number | null;
+    };
+    const roundCurrency = (value: number | null | undefined) =>
+      Math.round((value ?? 0) * 100) / 100;
+    const toAmounts = (
+      count: number,
+      values: PaymentSums | null | undefined,
+    ) => ({
+      transactionCount: count,
+      amount: roundCurrency(values?.amount),
+      tipAmount: roundCurrency(values?.tipAmount),
+      feeAmount: roundCurrency(values?.feeAmount),
+      taxAmount: roundCurrency(values?.taxAmount),
+      totalAmount: roundCurrency(values?.totalAmount),
+    });
+
+    const terminalMap = new Map<string, ReturnType<typeof toAmounts>>();
+    for (const group of terminalGroups) {
+      const terminal = group.device_number || "terminal_1";
+      const current = terminalMap.get(terminal);
+      const amounts = toAmounts(group._count._all, group._sum);
+      if (current) {
+        current.transactionCount += amounts.transactionCount;
+        current.amount += amounts.amount;
+        current.tipAmount += amounts.tipAmount;
+        current.feeAmount += amounts.feeAmount;
+        current.taxAmount += amounts.taxAmount;
+        current.totalAmount += amounts.totalAmount;
+      } else {
+        terminalMap.set(terminal, amounts);
+      }
+    }
+
+    return res.json({
+      success: true,
+      meta: {
+        start_date,
+        end_date,
+        timezone: texasTimezone,
+        recordCount: totals._count._all,
+      },
+      totals: toAmounts(totals._count._all, totals._sum),
+      byTerminal: Array.from(terminalMap, ([terminal, values]) => ({
+        terminal,
+        ...values,
+      })).sort((a, b) => a.terminal.localeCompare(b.terminal)),
+      byArtist: artistGroups
+        .map((group) => ({
+          artist: group.artist.trim() || "Unknown artist",
+          ...toAmounts(group._count._all, group._sum),
+        }))
+        .sort(
+          (a, b) =>
+            b.transactionCount - a.transactionCount ||
+            a.artist.localeCompare(b.artist),
+        ),
+    });
+  } catch (error: any) {
+    console.error("Error fetching Dejavoo tracking report:", error.message);
+    return res.status(500).json({
+      success: false,
+      error: "Failed to fetch Dejavoo tracking report.",
+    });
+  }
+};
+
 export const getPaidPayments = async (req: Request, res: Response) => {
   try {
     const { userId } = (req as any).user as { userId?: string };

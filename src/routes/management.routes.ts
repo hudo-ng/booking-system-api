@@ -15,6 +15,7 @@ import {
   getCleanSchedules,
   getDailyReportBySelectedDate,
   getDailyReportFormBySelectedMonthYear,
+  getDejavooTrackingReport,
   getFormBookingRequests,
   getNewFormBookingCount,
   getKpiForPiercingArtist,
@@ -63,6 +64,7 @@ router.get(
   getDailyReportFormBySelectedMonthYear,
 );
 router.get("/daily-report/daily-summary", getDailyReportBySelectedDate);
+router.get("/payments/dejavoo-tracking", getDejavooTrackingReport);
 router.post("/kpi-piercing-artist", getKpiForPiercingArtist);
 router.post("/tattoo-artist", requestTattooArtistPaymentByUserId);
 
