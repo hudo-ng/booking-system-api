@@ -1460,6 +1460,11 @@ export const verifyAdminPaymentRequest = async (
         );
       }
     } catch (syncError: any) {
+      const syncFailure = syncError.response?.data?.message
+        ? String(syncError.response.data.message)
+        : syncError.response?.status
+          ? `Recovery endpoint returned HTTP ${syncError.response.status}.`
+          : "Could not reach the recovery endpoint.";
       console.error(
         "Recovered payment Firebase sync failed:",
         syncError.response?.data || syncError.message,
@@ -1467,7 +1472,7 @@ export const verifyAdminPaymentRequest = async (
       return res.status(502).json({
         success: false,
         error:
-          "The card transaction was recovered, but the paid status could not be confirmed in Firestore and Realtime Database. Please retry.",
+          `The card transaction was recovered, but the paid status could not be confirmed: ${syncFailure}`,
       });
     }
 
