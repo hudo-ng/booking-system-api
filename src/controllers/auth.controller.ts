@@ -1302,6 +1302,19 @@ export const verifyAdminPaymentRequest = async (
       });
     }
 
+    if (
+      !["piercing", "tattoo"].includes(item_service) ||
+      !extra_data?.id ||
+      !extra_data?.documentId ||
+      !extra_data?.collectionId
+    ) {
+      return res.status(400).json({
+        success: false,
+        error:
+          "item_service, id, documentId, and collectionId are required to sync the recovered payment.",
+      });
+    }
+
     const targetTerminal = device_number || "terminal_2";
 
     const lookbackLimit = dayjs(requested_at).subtract(4, "hour").toDate();
@@ -1378,70 +1391,84 @@ export const verifyAdminPaymentRequest = async (
     }
 
     // 6. Sync to Prisma
-    const syncedRecord = await prisma.trackingPayment.create({
-      data: {
-        referenceId: match.ReferenceId,
-        paymentType: "Credit",
-        transactionType: match.TransactionType ?? "Sale",
-        invoiceNumber: match.InvoiceNumber,
-        batchNumber: match.BatchNumber,
-        transactionNumber: match.TransactionNumber,
-        authCode: match.AuthCode,
-        voided: match.Voided ?? false,
-        pnReferenceId: match.PNReferenceId,
-        totalAmount: match.Amounts?.TotalAmount,
-        amount: match.Amounts?.Amount,
-        tipAmount: match.Amounts?.TipAmount,
-        feeAmount: match.Amounts?.FeeAmount,
-        taxAmount: match.Amounts?.TaxAmount,
-        cardType: match.CardData?.CardType,
-        last4: match.CardData?.Last4,
-        name: match.CardData?.Name,
-        statusCode: match.GeneralResponse?.StatusCode,
-        message: match.GeneralResponse?.Message,
-        detailedMessage: match.GeneralResponse?.DetailedMessage,
-        artist: artist || "Recovery Sync",
-        payment_method: "Card",
-        item_service: item_service || "piercing",
-        device_number: targetTerminal,
-        document_id: extra_data?.documentId ?? "",
-        customer_name: extra_data?.customer_name ?? "",
-      },
-    });
+    const syncedRecordData = {
+      referenceId: match.ReferenceId,
+      paymentType: "Credit",
+      transactionType: match.TransactionType ?? "Sale",
+      invoiceNumber: match.InvoiceNumber,
+      batchNumber: match.BatchNumber,
+      transactionNumber: match.TransactionNumber,
+      authCode: match.AuthCode,
+      voided: match.Voided ?? false,
+      pnReferenceId: match.PNReferenceId,
+      totalAmount: match.Amounts?.TotalAmount,
+      amount: match.Amounts?.Amount,
+      tipAmount: match.Amounts?.TipAmount,
+      feeAmount: match.Amounts?.FeeAmount,
+      taxAmount: match.Amounts?.TaxAmount,
+      cardType: match.CardData?.CardType,
+      last4: match.CardData?.Last4,
+      name: match.CardData?.Name,
+      statusCode: match.GeneralResponse?.StatusCode,
+      message: match.GeneralResponse?.Message,
+      detailedMessage: match.GeneralResponse?.DetailedMessage,
+      artist: artist || "Recovery Sync",
+      payment_method: "Card",
+      item_service,
+      device_number: targetTerminal,
+      document_id: extra_data.documentId,
+      customer_name: extra_data.customer_name ?? "",
+    };
+    const existingSyncedRecord =
+      match.TransactionNumber != null
+        ? await prisma.trackingPayment.findFirst({
+            where: {
+              transactionNumber: String(match.TransactionNumber),
+              batchNumber:
+                match.BatchNumber != null ? String(match.BatchNumber) : null,
+              device_number: targetTerminal,
+            },
+            orderBy: { createdAt: "desc" },
+          })
+        : null;
+    const syncedRecord = existingSyncedRecord
+      ? await prisma.trackingPayment.update({
+          where: { id: existingSyncedRecord.id },
+          data: syncedRecordData,
+        })
+      : await prisma.trackingPayment.create({ data: syncedRecordData });
 
-    // 7. Update the external Form/Booking system
-    // 7. External Patch (Update the Tattoo/Piercing Form)
-    console.log("extra_data: ", extra_data);
-    console.log("item_service: ", item_service);
-    if (extra_data?.id && item_service) {
-      try {
-        await axios.patch(
-          `https://hyperinkersform.com/api/${item_service}/payment`,
-          {
-            // Use the synced record ID for the tracking and card reference
-            tracking_payment_id: syncedRecord.id,
-            cash_id: "", // Since this is a terminal recovery, cash is usually 0
-            card_id: syncedRecord.id,
-            status: "paid",
-            paid_by: "card",
-            cash: 0,
-            card: Number(amount),
-            id: extra_data.id,
-            tip: Number(match.Amounts?.TipAmount ?? 0),
-            documentId: extra_data.documentId,
-            collectionId: extra_data.collectionId,
-            paid_money: Number(amount),
-            // Default to false for recovery unless passed in extra_data
-            deposit_has_been_used: extra_data?.deposit_has_been_used ?? false,
-          },
+    // The recovery endpoint replaces the existing payment instead of appending one.
+    try {
+      const syncResponse = await axios.patch(
+        "https://hyperinkersform.com/api/payment/recover",
+        {
+          item_service,
+          tracking_payment_id: syncedRecord.id,
+          card: Number(amount),
+          id: extra_data.id,
+          tip: Number(match.Amounts?.TipAmount ?? 0),
+          documentId: extra_data.documentId,
+          collectionId: extra_data.collectionId,
+          terminal: targetTerminal,
+        },
+      );
+
+      if (syncResponse.data?.success !== true) {
+        throw new Error(
+          syncResponse.data?.message || "The form API did not confirm the update.",
         );
-      } catch (patchErr: any) {
-        console.error(
-          "External Patch Failed:",
-          patchErr.response?.data || patchErr.message,
-        );
-        // We don't throw here so the user still sees the successful DB sync
       }
+    } catch (syncError: any) {
+      console.error(
+        "Recovered payment Firebase sync failed:",
+        syncError.response?.data || syncError.message,
+      );
+      return res.status(502).json({
+        success: false,
+        error:
+          "The card transaction was recovered, but the paid status could not be confirmed in Firestore and Realtime Database. Please retry.",
+      });
     }
 
     return res.json({
