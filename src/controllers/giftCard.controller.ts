@@ -260,23 +260,26 @@ async function generateUniqueCode() {
   throw new Error("Could not generate a unique gift card code");
 }
 
-async function sendGiftCardNotifications(giftCard: {
-  id: string;
-  code: string;
-  initialAmount: number;
-  discountAmount: number;
-  paymentMethod: string;
-  buyerName: string;
-  buyerEmail: string;
-  buyerPhone: string | null;
-  buyerTransactionalSmsConsent: boolean;
-  recipientName: string;
-  recipientEmail: string;
-  recipientPhone: string | null;
-  recipientSmsPermissionConfirmed: boolean;
-  cardDesign: string;
-  giftMessage: string | null;
-}) {
+async function sendGiftCardNotifications(
+  giftCard: {
+    id: string;
+    code: string;
+    initialAmount: number;
+    discountAmount: number;
+    paymentMethod: string;
+    buyerName: string;
+    buyerEmail: string;
+    buyerPhone: string | null;
+    buyerTransactionalSmsConsent: boolean;
+    recipientName: string;
+    recipientEmail: string;
+    recipientPhone: string | null;
+    recipientSmsPermissionConfirmed: boolean;
+    cardDesign: string;
+    giftMessage: string | null;
+  },
+  options: { adminIssued?: boolean } = {},
+) {
   const amount = `$${giftCard.initialAmount.toFixed(2)}`;
   const discount = `$${giftCard.discountAmount.toFixed(2)}`;
   const discountedSubtotal =
@@ -289,30 +292,33 @@ async function sendGiftCardNotifications(giftCard: {
   const recipientName = escapeHtml(giftCard.recipientName);
   const paymentMethod = escapeHtml(giftCard.paymentMethod);
 
-  const notifications: { name: string; task: Promise<unknown> }[] = [
-    { name: "buyer email", task: mg.messages.create(process.env.MAILGUN_DOMAIN!, {
-      from: process.env.MAILGUN_FROM!,
-      to: giftCard.buyerEmail,
-      subject: isCashInStore
-        ? "Your Hyper Inkers gift card order"
-        : "You just made someone's day 🎁",
-      html: `<p>Hi ${buyerName},</p>
-             <p>${isCashInStore ? "Your gift card test order is ready." : `Thanks for the gift card — ${recipientName} is going to love it! Here's your receipt for the records:`}</p>
-             <ul>
-               <li>Gift card value: <strong>${amount}</strong></li>
-               <li>10% discount: <strong>-${discount}</strong></li>
-               <li>Convenience fee: <strong>$${convenienceFee.toFixed(2)}</strong></li>
-               <li>${isCashInStore ? "Amount due in store" : "Total charged"}: <strong>$${totalCharged.toFixed(2)}</strong></li>
-               <li>Recipient: ${recipientName}</li>
-               <li>Payment method: ${paymentMethod}</li>
-             </ul>
-             ${isCashInStore ? "<p>No online payment was taken. Payment is due in store.</p>" : ""}
-             <p>${recipientName} will receive the selected gift card design by email${giftCard.recipientSmsPermissionConfirmed ? " and text" : ""}.</p>
-             <p>Thanks for choosing us,<br/>Hyper Inkers</p>`,
-      text: `Hi ${giftCard.buyerName},\n\nGift card value: ${amount}\n10% discount: -${discount}\nConvenience fee: $${convenienceFee.toFixed(2)}\n${isCashInStore ? "Amount due in store" : "Total charged"}: $${totalCharged.toFixed(2)}\nRecipient: ${giftCard.recipientName}\nPayment method: ${giftCard.paymentMethod}${isCashInStore ? "\nNo online payment was taken. Payment is due in store." : ""}\n\nThanks for choosing us,\nHyper Inkers`,
-    }) },
-  ];
-
+  const notifications: { name: string; task: Promise<unknown> }[] = [];
+  if (!options.adminIssued) {
+    notifications.push({
+      name: "buyer email",
+      task: mg.messages.create(process.env.MAILGUN_DOMAIN!, {
+        from: process.env.MAILGUN_FROM!,
+        to: giftCard.buyerEmail,
+        subject: isCashInStore
+          ? "Your Hyper Inkers gift card order"
+          : "You just made someone's day 🎁",
+        html: `<p>Hi ${buyerName},</p>
+               <p>${isCashInStore ? "Your gift card test order is ready." : `Thanks for the gift card — ${recipientName} is going to love it! Here's your receipt for the records:`}</p>
+               <ul>
+                 <li>Gift card value: <strong>${amount}</strong></li>
+                 <li>10% discount: <strong>-${discount}</strong></li>
+                 <li>Convenience fee: <strong>$${convenienceFee.toFixed(2)}</strong></li>
+                 <li>${isCashInStore ? "Amount due in store" : "Total charged"}: <strong>$${totalCharged.toFixed(2)}</strong></li>
+                 <li>Recipient: ${recipientName}</li>
+                 <li>Payment method: ${paymentMethod}</li>
+               </ul>
+               ${isCashInStore ? "<p>No online payment was taken. Payment is due in store.</p>" : ""}
+               <p>${recipientName} will receive the selected gift card design by email${giftCard.recipientSmsPermissionConfirmed || options.adminIssued ? " and text" : ""}.</p>
+               <p>Thanks for choosing us,<br/>Hyper Inkers</p>`,
+        text: `Hi ${giftCard.buyerName},\n\nGift card value: ${amount}\n10% discount: -${discount}\nConvenience fee: $${convenienceFee.toFixed(2)}\n${isCashInStore ? "Amount due in store" : "Total charged"}: $${totalCharged.toFixed(2)}\nRecipient: ${giftCard.recipientName}\nPayment method: ${giftCard.paymentMethod}${isCashInStore ? "\nNo online payment was taken. Payment is due in store." : ""}\n\nThanks for choosing us,\nHyper Inkers`,
+      }),
+    });
+  }
   const imageUrl = createGiftCardImage(
     giftCard,
     giftCard.cardDesign as GiftCardDesign,
@@ -324,13 +330,20 @@ async function sendGiftCardNotifications(giftCard: {
         from: process.env.MAILGUN_FROM!,
         to: giftCard.recipientEmail,
         subject: `🎁 ${giftCard.buyerName} just sent you a gift!`,
-        html: renderGiftCardEmail(giftCard, giftCard.cardDesign as GiftCardDesign, url),
+        html: renderGiftCardEmail(
+          giftCard,
+          giftCard.cardDesign as GiftCardDesign,
+          url,
+        ),
         text: `Hey ${giftCard.recipientName},\n\n${giftCard.buyerName} sent you a ${amount} Hyper Inkers gift card.${giftCard.giftMessage ? `\n\n"${giftCard.giftMessage}"` : ""}\n\nYour code: ${giftCard.code}\nShow this code at checkout. Gift cards do not expire.`,
       }),
     ),
   });
 
-  if (giftCard.recipientSmsPermissionConfirmed && giftCard.recipientPhone) {
+  if (
+    (giftCard.recipientSmsPermissionConfirmed || options.adminIssued) &&
+    giftCard.recipientPhone
+  ) {
     notifications.push({
       name: "recipient MMS",
       task: imageUrl.then((url) =>
@@ -359,7 +372,11 @@ async function sendGiftCardNotifications(giftCard: {
   const results = await Promise.allSettled(
     notifications.map(({ task }) => task),
   );
-  const delivery = {
+  const delivery: {
+    recipientEmailSent: boolean;
+    recipientSmsSent: boolean;
+    buyerEmailSent: boolean;
+  } = {
     recipientEmailSent: false,
     recipientSmsSent: false,
     buyerEmailSent: false,
@@ -408,8 +425,14 @@ export const purchaseGiftCard = async (req: Request, res: Response) => {
   const hasTransactionalSmsConsent = buyerTransactionalSmsConsent === true;
   const hasRecipientSmsPermission = recipientSmsPermissionConfirmed === true;
 
-  const value = Math.round(Number(amount) * 100) / 100;
-  if (!Number.isFinite(value) || value < MIN_AMOUNT || value > MAX_AMOUNT) {
+  const rawValue = Number(amount);
+  const value = Math.round(rawValue * 100) / 100;
+  if (
+    !Number.isFinite(rawValue) ||
+    Math.abs(rawValue - value) > 0.00000001 ||
+    value < MIN_AMOUNT ||
+    value > MAX_AMOUNT
+  ) {
     return res.status(400).json({
       success: false,
       message: `Amount must be between $${MIN_AMOUNT} and $${MAX_AMOUNT}`,
@@ -634,6 +657,277 @@ export const purchaseGiftCard = async (req: Request, res: Response) => {
       message: payment?.id
         ? "Your payment went through but the gift card could not be issued. Please contact us with your payment reference."
         : "The test gift card could not be issued. No online payment was taken.",
+    });
+  }
+};
+
+export const createGiftCardForCustomer = async (
+  req: Request,
+  res: Response,
+) => {
+  const {
+    amount,
+    recipientName,
+    recipientEmail,
+    recipientPhone,
+    paymentMethod,
+    cardDesign,
+    giftMessage,
+  } = req.body as {
+    amount?: number;
+    recipientName?: string;
+    recipientEmail?: string;
+    recipientPhone?: string;
+    paymentMethod?: string;
+    cardDesign?: string;
+    giftMessage?: string;
+  };
+
+  const value = Math.round(Number(amount) * 100) / 100;
+  if (!Number.isFinite(value) || value < MIN_AMOUNT || value > MAX_AMOUNT) {
+    return res.status(400).json({
+      success: false,
+      message: `Amount must be between $${MIN_AMOUNT} and $${MAX_AMOUNT}`,
+    });
+  }
+  if (!recipientName?.trim() || !recipientEmail?.trim() || !recipientPhone) {
+    return res.status(400).json({
+      success: false,
+      message: "Recipient name, email, and phone number are required.",
+    });
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientEmail.trim())) {
+    return res.status(400).json({
+      success: false,
+      message: "Enter a valid recipient email address.",
+    });
+  }
+  const normalizedPhone = normalizeSmsPhone(recipientPhone);
+  if (!normalizedPhone) {
+    return res.status(400).json({
+      success: false,
+      message: "Enter a valid recipient phone number.",
+    });
+  }
+  if (!paymentMethod?.trim() || paymentMethod.trim().length > 80) {
+    return res.status(400).json({
+      success: false,
+      message: "Select a payment method or enter a valid custom payment method.",
+    });
+  }
+  if (!isGiftCardDesign(cardDesign)) {
+    return res.status(400).json({
+      success: false,
+      message: "Select a valid gift card design.",
+    });
+  }
+
+  try {
+    const userId = (req as any).user?.userId as string | undefined;
+    if (!userId) return res.sendStatus(401);
+    const owner = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { isOwner: true, name: true, email: true },
+    });
+    if (!owner?.isOwner) return res.sendStatus(403);
+
+    const giftCard = await prisma.giftCard.create({
+      data: {
+        code: await generateUniqueCode(),
+        initialAmount: value,
+        balance: value,
+        discountAmount: 0,
+        cardDesign,
+        paymentMethod: paymentMethod.trim(),
+        buyerName: owner.name,
+        buyerEmail: owner.email,
+        buyerPhone: null,
+        buyerMarketingSmsConsent: false,
+        buyerTransactionalSmsConsent: false,
+        termsAcceptedAt: null,
+        recipientName: recipientName.trim(),
+        recipientEmail: recipientEmail.trim(),
+        recipientPhone: normalizedPhone,
+        recipientSmsPermissionConfirmed: false,
+        giftMessage: giftMessage?.trim()
+          ? giftMessage.trim().slice(0, 300)
+          : null,
+      },
+    });
+
+    const delivery = await sendGiftCardNotifications(giftCard, {
+      adminIssued: true,
+    });
+    return res.status(201).json({
+      success: true,
+      giftCard,
+      delivery: {
+        recipientEmailSent: delivery.recipientEmailSent,
+        recipientSmsSent: delivery.recipientSmsSent,
+      },
+    });
+  } catch (error) {
+    console.error("Owner gift card issue failed:", error);
+    return res.status(500).json({
+      success: false,
+      message:
+        "Gift card could not be issued. Verify notification service configuration and try again.",
+    });
+  }
+};
+
+export const listGiftCardsForOwner = async (req: Request, res: Response) => {
+  try {
+    const userId = (req as any).user?.userId as string | undefined;
+    if (!userId) return res.sendStatus(401);
+    const owner = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { isOwner: true },
+    });
+    if (!owner?.isOwner) return res.sendStatus(403);
+
+    const giftCards = await prisma.giftCard.findMany({
+      orderBy: { createdAt: "desc" },
+      take: 2000,
+      select: {
+        id: true,
+        code: true,
+        initialAmount: true,
+        balance: true,
+        status: true,
+        paymentMethod: true,
+        recipientName: true,
+        recipientEmail: true,
+        recipientPhone: true,
+        createdAt: true,
+        redemptions: {
+          orderBy: { createdAt: "desc" },
+          select: {
+            id: true,
+            amount: true,
+            balanceAfter: true,
+            note: true,
+            createdAt: true,
+            redeemedBy: { select: { name: true } },
+          },
+        },
+      },
+    });
+    return res.json({ success: true, giftCards });
+  } catch (error) {
+    console.error("Owner gift card listing failed:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Could not load gift cards.",
+    });
+  }
+};
+
+export const deductGiftCardForOwner = async (req: Request, res: Response) => {
+  const { code, amount, note } = req.body as {
+    code?: string;
+    amount?: number;
+    note?: string;
+  };
+  const rawValue = Number(amount);
+  const value = Math.round(rawValue * 100) / 100;
+  if (
+    !code?.trim() ||
+    !Number.isFinite(rawValue) ||
+    Math.abs(rawValue - value) > 0.00000001 ||
+    value <= 0
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: "Enter a gift card code and a positive amount.",
+    });
+  }
+  if (note && note.trim().length > 300) {
+    return res.status(400).json({
+      success: false,
+      message: "Deduction note must be 300 characters or fewer.",
+    });
+  }
+
+  try {
+    const userId = (req as any).user?.userId as string | undefined;
+    if (!userId) return res.sendStatus(401);
+    const owner = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { isOwner: true },
+    });
+    if (!owner?.isOwner) return res.sendStatus(403);
+
+    const result = await prisma.$transaction(async (tx) => {
+      const card = await tx.giftCard.findUnique({
+        where: { code: code.trim().toUpperCase() },
+        select: { id: true, status: true, balance: true },
+      });
+      if (!card) throw new Error("GIFT_CARD_NOT_FOUND");
+      if (card.status !== "ACTIVE") throw new Error("GIFT_CARD_NOT_ACTIVE");
+
+      const updatedCount = await tx.giftCard.updateMany({
+        where: {
+          id: card.id,
+          status: "ACTIVE",
+          balance: { gte: value },
+        },
+        data: { balance: { decrement: value } },
+      });
+      if (updatedCount.count !== 1) throw new Error("INSUFFICIENT_BALANCE");
+
+      const updated = await tx.giftCard.findUniqueOrThrow({
+        where: { id: card.id },
+      });
+      const balanceAfter = Math.max(0, Math.round(updated.balance * 100) / 100);
+      const status = balanceAfter === 0 ? "REDEEMED" : "ACTIVE";
+      if (status !== updated.status || balanceAfter !== updated.balance) {
+        await tx.giftCard.update({
+          where: { id: card.id },
+          data: { status, balance: balanceAfter },
+        });
+      }
+
+      const redemption = await tx.giftCardRedemption.create({
+        data: {
+          giftCardId: card.id,
+          amount: value,
+          balanceAfter,
+          redeemedById: userId,
+          note: note?.trim() || "Owner deduction",
+        },
+      });
+      return {
+        giftCard: { ...updated, balance: balanceAfter, status },
+        redemption,
+      };
+    });
+    return res.json({ success: true, ...result });
+  } catch (error) {
+    if (error instanceof Error) {
+      if (error.message === "GIFT_CARD_NOT_FOUND") {
+        return res.status(404).json({
+          success: false,
+          message: "Gift card not found.",
+        });
+      }
+      if (error.message === "GIFT_CARD_NOT_ACTIVE") {
+        return res.status(400).json({
+          success: false,
+          message: "Gift card is not active.",
+        });
+      }
+      if (error.message === "INSUFFICIENT_BALANCE") {
+        return res.status(400).json({
+          success: false,
+          message: "Insufficient gift card balance.",
+        });
+      }
+    }
+    console.error("Owner gift card deduction failed:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Could not deduct from gift card.",
     });
   }
 };

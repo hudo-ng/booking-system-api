@@ -495,6 +495,7 @@ model GiftCardRedemption {
   giftCardId    String
   amount        Float
   appointmentId String?
+  note          String?
   createdAt     DateTime @default(now())
   balanceAfter  Float
   redeemedById  String?
