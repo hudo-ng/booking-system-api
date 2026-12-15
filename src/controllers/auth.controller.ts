@@ -267,6 +267,7 @@ const validateBatchPaymentRequest = (req: Request): string | null => {
 };
 
 export const createPaymentRequest = async (req: Request, res: Response) => {
+  let giftCardWasRedeemed = false;
   try {
     const { artist, Cash, Card, item_service, is_cashapp, extra_data } =
       req.body;
@@ -276,6 +277,93 @@ export const createPaymentRequest = async (req: Request, res: Response) => {
       return res
         .status(400)
         .json({ success: false, error: "Amount and artist are required" });
+    }
+
+    const giftCardAmount = Number(extra_data?.gift_card_amount ?? 0);
+    const giftCardCode =
+      typeof extra_data?.gift_card_code === "string"
+        ? extra_data.gift_card_code.trim().toUpperCase()
+        : "";
+    let giftCardForPayment: {
+      id: string;
+      code: string;
+      balance: number;
+      status: string;
+      paymentMethod: string;
+    } | null = null;
+    const totalAmount = Number(
+      extra_data?.total_amount ?? extra_data?.price ?? NaN,
+    );
+    if (giftCardAmount < 0 || !Number.isFinite(giftCardAmount)) {
+      return res.status(400).json({
+        success: false,
+        error: "Gift card amount must be a valid positive amount",
+      });
+    }
+    if (giftCardAmount > 0) {
+      const cashAmount = Number(Cash ?? 0);
+      const cardAmount = Number(Card ?? 0);
+      if (
+        !/^[A-Z0-9]{10}$/.test(giftCardCode) ||
+        !Number.isFinite(totalAmount) ||
+        totalAmount <= 0 ||
+        giftCardAmount > totalAmount ||
+        !Number.isFinite(cashAmount) ||
+        !Number.isFinite(cardAmount) ||
+        cashAmount < 0 ||
+        cardAmount < 0
+      ) {
+        return res.status(400).json({
+          success: false,
+          error: "Gift card and payment amounts are invalid",
+        });
+      }
+      if (
+        Math.abs(cashAmount + cardAmount + giftCardAmount - totalAmount) > 0.01
+      ) {
+        return res.status(400).json({
+          success: false,
+          error: "Payment tender amounts must match the total due",
+        });
+      }
+
+      giftCardForPayment = await prisma.giftCard.findUnique({
+        where: { code: giftCardCode },
+        select: {
+          id: true,
+          code: true,
+          balance: true,
+          status: true,
+          paymentMethod: true,
+        },
+      });
+      if (
+        !giftCardForPayment ||
+        giftCardForPayment.status !== "ACTIVE" ||
+        giftCardForPayment.balance < giftCardAmount
+      ) {
+        return res.status(400).json({
+          success: false,
+          error: "Gift card is unavailable or has insufficient balance",
+        });
+      }
+      if (
+        giftCardForPayment.paymentMethod.trim().toLowerCase() ===
+          "toy donation" &&
+        (String(item_service).toLowerCase() !== "tattoo" ||
+          Number(extra_data?.service_price ?? totalAmount) < 200)
+      ) {
+        return res.status(400).json({
+          success: false,
+          error:
+            "Toy Donation gift cards can only be redeemed toward a tattoo valued at $200 or more instore.",
+        });
+      }
+    } else if (giftCardCode) {
+      return res.status(400).json({
+        success: false,
+        error: "A positive gift card amount is required",
+      });
     }
 
     // --- Generate ReferenceId (day starts at 06:00) ---
@@ -324,6 +412,8 @@ export const createPaymentRequest = async (req: Request, res: Response) => {
     }
     let cashRecord = null;
     let cardRecord = null;
+    let giftCardRecord = null;
+    let giftCardRedemption = null;
     let dejavoo = null;
     // --- CASH PAYMENT ---
     if (typeof Cash === "number" && Cash > 0) {
@@ -523,6 +613,107 @@ export const createPaymentRequest = async (req: Request, res: Response) => {
         },
       });
     }
+    if (
+      giftCardAmount > 0 &&
+      typeof Card === "number" &&
+      Card > 0 &&
+      !dejavoo?.GeneralResponse?.Message?.toLowerCase().includes("approved")
+    ) {
+      return res.status(400).json({
+        success: false,
+        partial: Boolean(cashRecord?.id),
+        error: cashRecord?.id
+          ? "Cash was recorded, but the card payment failed and the gift card was not redeemed. Verify the cash payment before retrying."
+          : "Card payment failed; gift card was not redeemed.",
+        dejavoo,
+        cashRecord,
+        cardRecord,
+        referenceId: nextReferenceId,
+      });
+    }
+
+    if (giftCardAmount > 0 && giftCardForPayment) {
+      try {
+        const redemptionResult = await prisma.$transaction(async (tx) => {
+          const currentGiftCard = await tx.giftCard.findUnique({
+            where: { id: giftCardForPayment!.id },
+          });
+          if (
+            !currentGiftCard ||
+            currentGiftCard.status !== "ACTIVE" ||
+            currentGiftCard.balance < giftCardAmount
+          ) {
+            throw new Error(
+              "Gift card is unavailable or has insufficient balance",
+            );
+          }
+
+          const updatedCount = await tx.giftCard.updateMany({
+            where: {
+              id: currentGiftCard.id,
+              status: "ACTIVE",
+              balance: { gte: giftCardAmount },
+            },
+            data: { balance: { decrement: giftCardAmount } },
+          });
+          if (updatedCount.count !== 1) {
+            throw new Error(
+              "Gift card balance changed. Validate it and try again.",
+            );
+          }
+
+          let updatedGiftCard = await tx.giftCard.findUniqueOrThrow({
+            where: { id: currentGiftCard.id },
+          });
+          if (updatedGiftCard.balance < 0.01) {
+            updatedGiftCard = await tx.giftCard.update({
+              where: { id: currentGiftCard.id },
+              data: { balance: 0, status: "REDEEMED" },
+            });
+          }
+
+          const redemption = await tx.giftCardRedemption.create({
+            data: {
+              giftCardId: currentGiftCard.id,
+              amount: giftCardAmount,
+              balanceAfter: updatedGiftCard.balance,
+              appointmentId: extra_data?.appointment_id ?? null,
+              note: `POS payment - ${String(item_service || "service")}`,
+            },
+          });
+          const trackingPayment = await tx.trackingPayment.create({
+            data: {
+              referenceId: nextReferenceId,
+              paymentType: "Gift Card",
+              transactionType: "GiftCardPayment",
+              amount: giftCardAmount,
+              artist,
+              payment_method: "Gift Card",
+              item_service: item_service ? item_service : "Undefined",
+              service_price: totalAmount,
+              document_id: extra_data?.documentId ?? "",
+              customer_name: extra_data?.customer_name ?? "",
+              customer_phone: extra_data?.customer_phone ?? "",
+            },
+          });
+          return { giftCard: updatedGiftCard, redemption, trackingPayment };
+        });
+        giftCardRecord = redemptionResult.trackingPayment;
+        giftCardRedemption = redemptionResult.redemption;
+        giftCardWasRedeemed = true;
+      } catch (redemptionError) {
+        console.error("Gift card payment redemption failed:", redemptionError);
+        const tenderWasRecorded = Boolean(cashRecord?.id || cardRecord?.id);
+        return res.status(409).json({
+          success: false,
+          partial: tenderWasRecorded,
+          error: tenderWasRecorded
+            ? "The other payment tender was recorded, but the gift card was not redeemed. Do not retry; verify the payment before proceeding."
+            : "Gift card redemption failed. Validate the code and try again.",
+        });
+      }
+    }
+
     // UPDATE PAY IN FIREBASE DATABASE
     let is_failed = false;
     const isBatchPayment = Array.isArray(extra_data?.payments);
@@ -540,7 +731,7 @@ export const createPaymentRequest = async (req: Request, res: Response) => {
             dejavoo,
             cashRecord,
             cardRecord,
-            id: cashRecord?.id ?? cardRecord?.id ?? "",
+            id: cashRecord?.id ?? cardRecord?.id ?? giftCardRecord?.id ?? "",
             cash_id: cashRecord?.id ?? "",
             card_id: cardRecord?.id ?? "",
             referenceId: nextReferenceId,
@@ -599,7 +790,7 @@ export const createPaymentRequest = async (req: Request, res: Response) => {
         }
       }
       // PAYMENT SUCCESFULLY
-      if (!cardRecord?.id && !cashRecord?.id) {
+      if (!cardRecord?.id && !cashRecord?.id && !giftCardRecord?.id) {
         is_failed = true;
       }
       console.log("is_failed:", is_failed);
@@ -611,20 +802,28 @@ export const createPaymentRequest = async (req: Request, res: Response) => {
             await axios.patch(
               `https://hyperinkersform.com/api/${item_service}/payment`,
               {
-                tracking_payment_id: cashRecord?.id ?? cardRecord?.id ?? "",
+                tracking_payment_id:
+                  cashRecord?.id ?? cardRecord?.id ?? giftCardRecord?.id ?? "",
                 cash_id: cashRecord?.id ?? "",
                 card_id: cardRecord?.id ?? "",
+                gift_card_id: giftCardRecord?.id ?? "",
                 status: "paid",
                 paid_by: extra_data?.paid_by ?? "",
                 cash: payment.cash ?? Cash ?? 0,
                 card: payment.card ?? Card ?? 0,
+                gift_card_amount:
+                  payment.gift_card_amount ?? extra_data?.gift_card_amount ?? 0,
                 id: payment.id ?? extra_data?.id,
                 tip: dejavoo?.Amounts?.TipAmount ?? 0,
                 documentId: payment.documentId ?? extra_data?.documentId,
                 collectionId: payment.collectionId ?? extra_data?.collectionId,
                 paid_money:
                   payment.amount ??
-                  (payment.cash ?? Cash ?? 0) + (payment.card ?? Card ?? 0),
+                  (payment.cash ?? Cash ?? 0) +
+                    (payment.card ?? Card ?? 0) +
+                    (payment.gift_card_amount ??
+                      extra_data?.gift_card_amount ??
+                      0),
                 deposit_has_been_used: deposit_has_been_used,
                 ...(deposit_amount > 0 && { deposit: deposit_amount }),
                 terminal: "terminal_1",
@@ -657,7 +856,8 @@ export const createPaymentRequest = async (req: Request, res: Response) => {
           item_service === "tattoo" ||
           extra_data?.item_service === "tattoo"
         ) {
-          const newPaymentAmount = (Cash ?? 0) + (Card ?? 0);
+          const newPaymentAmount =
+            (Cash ?? 0) + (Card ?? 0) + giftCardAmount;
           try {
             const existingCustomer = await prisma.signInCustomer.findUnique({
               where: { document_id: extra_data?.documentId },
@@ -691,13 +891,24 @@ export const createPaymentRequest = async (req: Request, res: Response) => {
       dejavoo,
       cashRecord,
       cardRecord,
-      id: cashRecord?.id ?? cardRecord?.id ?? "",
+      giftCardRecord,
+      giftCardRedemption,
+      id: cashRecord?.id ?? cardRecord?.id ?? giftCardRecord?.id ?? "",
       cash_id: cashRecord?.id ?? "",
       card_id: cardRecord?.id ?? "",
       referenceId: nextReferenceId,
     });
   } catch (err: any) {
     console.error("Payment Error:", err.response?.data || err.message);
+
+    if (giftCardWasRedeemed) {
+      return res.status(502).json({
+        success: false,
+        partial: true,
+        error:
+          "The gift card was redeemed, but the payment record could not be fully synchronized. Do not retry; verify the payment first.",
+      });
+    }
 
     // Terminal busy
     if (err.response?.data?.GeneralResponse?.StatusCode === "2008") {

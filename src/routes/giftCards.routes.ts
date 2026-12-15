@@ -6,6 +6,7 @@ import {
   getGiftCardByCode,
   listGiftCardsForOwner,
   redeemGiftCard,
+  validateGiftCardForPayment,
 } from "../controllers/giftCard.controller";
 import { authenticate } from "../middleware/auth";
 import { requireOwner } from "../middleware/requireOwner";
@@ -27,6 +28,7 @@ router.post(
   requireOwner,
   deductGiftCardForOwner,
 );
+router.post("/validate-payment", validateGiftCardForPayment);
 router.get("/:code", getGiftCardByCode);
 router.post("/redeem", authenticate, redeemGiftCard);
 

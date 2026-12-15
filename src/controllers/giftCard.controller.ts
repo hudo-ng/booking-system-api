@@ -207,6 +207,7 @@ function renderGiftCardEmail(
   },
   design: GiftCardDesign,
   imageUrl: string,
+  redemptionTerms = "",
 ) {
   const artUrl = escapeHtml(imageUrl);
   const amount = `$${giftCard.initialAmount.toFixed(2)}`;
@@ -227,6 +228,7 @@ function renderGiftCardEmail(
           <p>${buyerName} sent you a ${amount} gift card.</p>
           ${giftMessage}
           <p>Your redemption code: <strong style="font-family:'Courier New',monospace;font-size:20px;">${escapeHtml(giftCard.code)}</strong></p>
+          ${redemptionTerms ? `<p>${escapeHtml(redemptionTerms)}</p>` : ""}
           <p>Show this code at checkout. Gift cards do not expire.</p>
         </td></tr>
       </table>
@@ -288,6 +290,11 @@ async function sendGiftCardNotifications(
     Math.round(discountedSubtotal * CARD_FEE_RATE * 100) / 100;
   const totalCharged = discountedSubtotal + convenienceFee;
   const isCashInStore = giftCard.paymentMethod === CASH_IN_STORE_METHOD;
+  const isToyDonation =
+    giftCard.paymentMethod.trim().toLowerCase() === "toy donation";
+  const redemptionTerms = isToyDonation
+    ? "Redeem toward a tattoo valued at $200 or more instore."
+    : "";
   const buyerName = escapeHtml(giftCard.buyerName);
   const recipientName = escapeHtml(giftCard.recipientName);
   const paymentMethod = escapeHtml(giftCard.paymentMethod);
@@ -312,10 +319,11 @@ async function sendGiftCardNotifications(
                  <li>Recipient: ${recipientName}</li>
                  <li>Payment method: ${paymentMethod}</li>
                </ul>
+               ${redemptionTerms ? `<p>${redemptionTerms}</p>` : ""}
                ${isCashInStore ? "<p>No online payment was taken. Payment is due in store.</p>" : ""}
                <p>${recipientName} will receive the selected gift card design by email${giftCard.recipientSmsPermissionConfirmed || options.adminIssued ? " and text" : ""}.</p>
                <p>Thanks for choosing us,<br/>Hyper Inkers</p>`,
-        text: `Hi ${giftCard.buyerName},\n\nGift card value: ${amount}\n10% discount: -${discount}\nConvenience fee: $${convenienceFee.toFixed(2)}\n${isCashInStore ? "Amount due in store" : "Total charged"}: $${totalCharged.toFixed(2)}\nRecipient: ${giftCard.recipientName}\nPayment method: ${giftCard.paymentMethod}${isCashInStore ? "\nNo online payment was taken. Payment is due in store." : ""}\n\nThanks for choosing us,\nHyper Inkers`,
+        text: `Hi ${giftCard.buyerName},\n\nGift card value: ${amount}\n10% discount: -${discount}\nConvenience fee: $${convenienceFee.toFixed(2)}\n${isCashInStore ? "Amount due in store" : "Total charged"}: $${totalCharged.toFixed(2)}\nRecipient: ${giftCard.recipientName}\nPayment method: ${giftCard.paymentMethod}${redemptionTerms ? `\n${redemptionTerms}` : ""}${isCashInStore ? "\nNo online payment was taken. Payment is due in store." : ""}\n\nThanks for choosing us,\nHyper Inkers`,
       }),
     });
   }
@@ -334,8 +342,9 @@ async function sendGiftCardNotifications(
           giftCard,
           giftCard.cardDesign as GiftCardDesign,
           url,
+          redemptionTerms,
         ),
-        text: `Hey ${giftCard.recipientName},\n\n${giftCard.buyerName} sent you a ${amount} Hyper Inkers gift card.${giftCard.giftMessage ? `\n\n"${giftCard.giftMessage}"` : ""}\n\nYour code: ${giftCard.code}\nShow this code at checkout. Gift cards do not expire.`,
+        text: `Hey ${giftCard.recipientName},\n\n${giftCard.buyerName} sent you a ${amount} Hyper Inkers gift card.${giftCard.giftMessage ? `\n\n"${giftCard.giftMessage}"` : ""}${redemptionTerms ? `\n\n${redemptionTerms}` : ""}\n\nYour code: ${giftCard.code}\nShow this code at checkout. Gift cards do not expire.`,
       }),
     ),
   });
@@ -349,7 +358,7 @@ async function sendGiftCardNotifications(
       task: imageUrl.then((url) =>
         sendGiftCardSMS(
           giftCard.recipientPhone!,
-          `🎁 ${giftCard.buyerName} sent you a ${amount} Hyper Inkers gift card. Code: ${giftCard.code}. Show it at checkout. Gift cards do not expire. Reply STOP to opt out or HELP for help.`,
+          `🎁 ${giftCard.buyerName} sent you a ${amount} Hyper Inkers gift card. Code: ${giftCard.code}.${redemptionTerms ? ` ${redemptionTerms}` : ""} Show it at checkout. Gift cards do not expire. Reply STOP to opt out or HELP for help.`,
           url,
         ),
       ),
@@ -362,8 +371,8 @@ async function sendGiftCardNotifications(
       task: sendGiftCardSMS(
         giftCard.buyerPhone,
         isCashInStore
-          ? `Hyper Inkers: your gift card test order for ${giftCard.recipientName} is ready. $${totalCharged.toFixed(2)} is due in store; no online payment was taken. Reply STOP to opt out or HELP for help.`
-          : `Hyper Inkers: your ${amount} gift card purchase for ${giftCard.recipientName} is confirmed. Reply STOP to opt out or HELP for help.`,
+          ? `Hyper Inkers: your gift card test order for ${giftCard.recipientName} is ready. $${totalCharged.toFixed(2)} is due in store; no online payment was taken.${redemptionTerms ? ` ${redemptionTerms}` : ""} Reply STOP to opt out or HELP for help.`
+          : `Hyper Inkers: your ${amount} gift card purchase for ${giftCard.recipientName} is confirmed.${redemptionTerms ? ` ${redemptionTerms}` : ""} Reply STOP to opt out or HELP for help.`,
       ),
     });
   }
@@ -966,6 +975,73 @@ export const getGiftCardByCode = async (req: Request, res: Response) => {
     return res.status(500).json({
       success: false,
       message: error instanceof Error ? error.message : "An unknown error occurred",
+    });
+  }
+};
+
+export const validateGiftCardForPayment = async (
+  req: Request,
+  res: Response,
+) => {
+  try {
+    const code =
+      typeof req.body.code === "string" ? req.body.code.trim().toUpperCase() : "";
+    if (!/^[A-Z0-9]{10}$/.test(code)) {
+      return res.status(400).json({
+        success: false,
+        message: "Enter a valid gift card code.",
+      });
+    }
+
+    const giftCard = await prisma.giftCard.findUnique({
+      where: { code },
+      select: {
+        code: true,
+        balance: true,
+        status: true,
+        paymentMethod: true,
+      },
+    });
+    if (!giftCard) {
+      return res.status(404).json({
+        success: false,
+        message: "Gift card not found.",
+      });
+    }
+    if (giftCard.status !== "ACTIVE" || giftCard.balance <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: "This gift card has no available balance.",
+      });
+    }
+
+    const isToyDonation =
+      giftCard.paymentMethod.trim().toLowerCase() === "toy donation";
+    const itemService =
+      typeof req.body.itemService === "string"
+        ? req.body.itemService.toLowerCase()
+        : "";
+    const servicePrice = Number(req.body.servicePrice);
+    const eligible =
+      !isToyDonation || (itemService === "tattoo" && servicePrice >= 200);
+
+    return res.json({
+      success: true,
+      giftCard: {
+        code: giftCard.code,
+        balance: giftCard.balance,
+        paymentMethod: giftCard.paymentMethod,
+        eligible,
+        eligibilityMessage: eligible
+          ? null
+          : "Toy Donation gift cards can only be redeemed toward a tattoo valued at $200 or more instore.",
+      },
+    });
+  } catch (error) {
+    console.error("Gift card payment validation error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Could not validate this gift card.",
     });
   }
 };
