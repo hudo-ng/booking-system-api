@@ -2357,6 +2357,7 @@ export const sendWeeklyReceptionPaystub = async (
   req: Request,
   res: Response,
 ) => {
+  let activeUser: { id: string; name: string } | null = null;
   try {
     console.log("Starting weekly reception paystub generation...");
     const receptionists = await prisma.user.findMany({
@@ -2367,6 +2368,7 @@ export const sendWeeklyReceptionPaystub = async (
     });
 
     const results = [];
+    console.log(`Eligible receptionists: ${receptionists.length}`);
 
     const today = dayjs().subtract(4, "day");
     const fromDate = today.startOf("week").subtract(1, "week").add(1, "day");
@@ -2386,6 +2388,8 @@ export const sendWeeklyReceptionPaystub = async (
 
     for (const user of receptionists) {
       const { id: userId } = user;
+      activeUser = { id: userId, name: user.name };
+      console.log(`Paystub started: ${user.name} (${userId})`);
       const isFree15Hour = false;
 
       const week = await getReceptionWeekData(
@@ -2393,7 +2397,11 @@ export const sendWeeklyReceptionPaystub = async (
         format(fromDate),
         format(toDate),
       );
-      if (!week?.user) continue;
+      if (!week?.user) {
+        console.warn(`Paystub skipped: ${user.name} (${userId}) - user not found`);
+        activeUser = null;
+        continue;
+      }
 
       const userProfile = week.user;
 
@@ -2843,27 +2851,48 @@ export const sendWeeklyReceptionPaystub = async (
           grossAmount: gross,
         },
       });
-      console.log(
-        `Paystub generated for ${week.user.name} (${userId}) - Gross: $${gross.toFixed(2)} - URL: ${uploadResponse.url}`,
-      );
-      const mg = new Mailgun(FormData).client({
-        username: "api",
-        key: process.env.MAILGUN_API_KEY!,
-      });
-      await mg.messages.create(process.env.MAILGUN_DOMAIN!, {
-        from: process.env.MAILGUN_FROM!,
-        to: week.user?.email ?? "canhducc@gmail.com",
-        subject: `Weekly Paystub (${fromDate.format("MMM DD")} - ${toDate.format("MMM DD")})`,
-        html: `<p>Your paystub is ready. <a href="${uploadResponse.url}">Click here to view online.</a></p>`,
-        attachment: [{ filename: "paystub.png", data: Buffer.from(image) }],
-      });
+      console.log(`Paystub generated: ${user.name} (${userId})`);
+      let emailSent = false;
+      try {
+        const mg = new Mailgun(FormData).client({
+          username: "api",
+          key: process.env.MAILGUN_API_KEY!,
+        });
+        await mg.messages.create(process.env.MAILGUN_DOMAIN!, {
+          from: process.env.MAILGUN_FROM!,
+          to: week.user?.email ?? "canhducc@gmail.com",
+          subject: `Weekly Paystub (${fromDate.format("MMM DD")} - ${toDate.format("MMM DD")})`,
+          html: `<p>Your paystub is ready. <a href="${uploadResponse.url}">Click here to view online.</a></p>`,
+          attachment: [{ filename: "paystub.png", data: Buffer.from(image) }],
+        });
+        emailSent = true;
+        console.log(`Paystub email sent: ${user.name} (${userId})`);
+      } catch (emailError) {
+        const message =
+          emailError instanceof Error ? emailError.message : String(emailError);
+        console.error(
+          `Paystub email failed: ${user.name} (${userId}) - ${message.slice(0, 300)}`,
+        );
+      }
 
-      results.push({ name: week.user.name, gross, url: uploadResponse.url });
+      results.push({
+        name: week.user.name,
+        gross,
+        url: uploadResponse.url,
+        emailSent,
+      });
+      activeUser = null;
     }
 
+    console.log(`Weekly reception paystubs completed: ${results.length}`);
     return res.json({ success: true, processed: results });
   } catch (error: any) {
-    console.error("Weekly paystub batch error:", error);
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(
+      activeUser
+        ? `Paystub failed: ${activeUser.name} (${activeUser.id}) - ${message.slice(0, 300)}`
+        : `Weekly paystub batch failed: ${message.slice(0, 300)}`,
+    );
     return res.status(500).json({ message: error.message });
   }
 };
