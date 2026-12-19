@@ -2170,6 +2170,7 @@ export const getPaidPayments = async (req: Request, res: Response) => {
 };
 
 export const voidPaymentRequest = async (req: Request, res: Response) => {
+  let reversalStarted = false;
   try {
     const { userId } = (req as any).user as { userId?: string };
     if (!userId) return res.status(401).json({ error: "Unauthorized" });
@@ -2200,10 +2201,39 @@ export const voidPaymentRequest = async (req: Request, res: Response) => {
         .json({ success: false, error: "Payment record not found." });
     }
 
-    if (originalPayment.voided) {
+    if (
+      originalPayment.voided ||
+      originalPayment.transactionType === "ReversalPending" ||
+      originalPayment.transactionType.toLowerCase().includes("return")
+    ) {
       return res
-        .status(400)
-        .json({ success: false, error: "This transaction is already voided." });
+        .status(409)
+        .json({ success: false, error: "This payment is already reversed or requires review." });
+    }
+
+    try {
+      await reverseExternalFormPayment(originalPayment, extra_data, "voided", true);
+    } catch (error) {
+      console.error("Could not verify Firebase records before void:", error);
+      return res.status(409).json({
+        success: false,
+        error: "Could not verify the original Firebase payment records. No void was attempted.",
+      });
+    }
+
+    const claim = await prisma.trackingPayment.updateMany({
+      where: {
+        id: tracking_payment_id,
+        voided: false,
+        transactionType: originalPayment.transactionType,
+      },
+      data: { transactionType: "ReversalPending" },
+    });
+    if (claim.count !== 1) {
+      return res.status(409).json({
+        success: false,
+        error: "Another reversal is already in progress or this payment has changed.",
+      });
     }
 
     // --- CASH/CASHAPP BYPASS ---
@@ -2211,11 +2241,12 @@ export const voidPaymentRequest = async (req: Request, res: Response) => {
       originalPayment.paymentType === "Cash" ||
       originalPayment.paymentType === "CashApp"
     ) {
+      reversalStarted = true;
+      await reverseExternalFormPayment(originalPayment, extra_data);
       const updatedCashRecord = await prisma.trackingPayment.update({
         where: { id: tracking_payment_id },
         data: { voided: true, transactionType: "VoidedPayment" },
       });
-      await reverseExternalFormPayment(originalPayment, extra_data);
       return res.json({
         success: true,
         message: "Cash voided internally.",
@@ -2229,6 +2260,10 @@ export const voidPaymentRequest = async (req: Request, res: Response) => {
     const { Tpn, Authkey, RegisterId } = getTerminalCredentials(targetDevice);
 
     if (!Tpn || !Authkey) {
+      await prisma.trackingPayment.update({
+        where: { id: tracking_payment_id },
+        data: { transactionType: originalPayment.transactionType },
+      });
       return res.status(500).json({
         success: false,
         error: `Missing essential terminal config (Tpn/Authkey) for identifier: ${targetDevice}`,
@@ -2272,12 +2307,9 @@ export const voidPaymentRequest = async (req: Request, res: Response) => {
       IsReadyForIS: false,
     };
 
-    console.log(
-      "[OUTBOUND PAYLOAD TO SPINPOS]:",
-      JSON.stringify(payload, null, 2),
-    );
     console.log("=== [DEJAVOO DEEP TELEMETRY END] ===");
 
+    reversalStarted = true;
     const response = await axios.post(
       "https://spinpos.net/v2/Payment/Void",
       payload,
@@ -2286,12 +2318,16 @@ export const voidPaymentRequest = async (req: Request, res: Response) => {
 
     const dejavooResult = response.data;
 
-    console.log(
-      "[RAW INBOUND API RESPONSE]:",
-      JSON.stringify(dejavooResult, null, 2),
-    );
+    if (typeof dejavooResult?.GeneralResponse?.StatusCode !== "string" ||
+        !dejavooResult.GeneralResponse.StatusCode) {
+      throw new Error("Terminal response did not confirm the void outcome.");
+    }
 
     if (dejavooResult?.GeneralResponse?.StatusCode !== "0000") {
+      await prisma.trackingPayment.update({
+        where: { id: tracking_payment_id },
+        data: { transactionType: originalPayment.transactionType },
+      });
       return res.status(422).json({
         success: false,
         error:
@@ -2302,19 +2338,18 @@ export const voidPaymentRequest = async (req: Request, res: Response) => {
       });
     }
 
+    await reverseExternalFormPayment(originalPayment, extra_data);
     const updatedCardRecord = await prisma.trackingPayment.update({
       where: { id: tracking_payment_id },
       data: {
         voided: true,
-        transactionType: dejavooResult?.TransactionType ?? "VoidedCardPayment",
+        transactionType: "VoidedCardPayment",
         statusCode: dejavooResult?.GeneralResponse?.StatusCode,
         message: dejavooResult?.GeneralResponse?.Message,
         detailedMessage: dejavooResult?.GeneralResponse?.DetailedMessage,
         device_number: targetDevice,
       },
     });
-
-    await reverseExternalFormPayment(originalPayment, extra_data);
 
     return res.json({
       success: true,
@@ -2333,9 +2368,12 @@ export const voidPaymentRequest = async (req: Request, res: Response) => {
     } else {
       console.error("System Runtime Error Message:", err.message);
     }
-    return res
-      .status(500)
-      .json({ success: false, error: err.response?.data || err.message });
+    return res.status(500).json({
+      success: false,
+      error: reversalStarted
+        ? "The void outcome or synchronization is uncertain. Do not retry; verify the terminal and payment records."
+        : "The void could not be started. Check the payment record before retrying.",
+    });
   }
 };
 /**
@@ -2344,37 +2382,33 @@ export const voidPaymentRequest = async (req: Request, res: Response) => {
 export const reverseExternalFormPayment = async (
   originalPayment: any,
   extra_data: any,
+  status: "voided" | "refunded" = "voided",
+  validateOnly = false,
 ) => {
   try {
-    // 1. Identify the structural parameters
-    const documentId = extra_data?.documentId || originalPayment.document_id;
-    const realtimeDbId = extra_data?.id || originalPayment.document_id;
-    const collectionId =
-      extra_data?.collectionId || originalPayment.item_service;
+    const documentId = originalPayment.document_id;
+    const realtimeDbId = extra_data?.id;
+    const collectionId = extra_data?.collectionId;
+    const segment = originalPayment.item_service;
 
-    // 2. Determine if it's a piercing or tattoo based on the artist
-    const piercingArtists = ["nicole", "yen", "zoe", "others"];
-    const artistName = (originalPayment.artist || "").toLowerCase().trim();
-
-    const isPiercing =
-      piercingArtists.includes(artistName) || collectionId === "piercing";
-
-    // 3. Dynamic endpoint routing selector
-    const segment = isPiercing ? "piercing" : "tattoo";
-    const webhookUrl = `https://hyperinkersform.com/api/${segment}/payment`;
-
-    if (!documentId || !collectionId || !realtimeDbId) {
-      console.error("[WEBHOOK ERROR] Blocked: Missing critical identifiers.", {
-        documentId,
-        collectionId,
-        realtimeDbId,
-      });
-      return;
+    if (
+      typeof documentId !== "string" ||
+      !documentId ||
+      (extra_data?.documentId && extra_data.documentId !== documentId) ||
+      typeof realtimeDbId !== "string" ||
+      !realtimeDbId ||
+      typeof collectionId !== "string" ||
+      !/^\d{8}$/.test(collectionId) ||
+      (segment !== "piercing" && segment !== "tattoo")
+    ) {
+      throw new Error("Missing or invalid Firebase payment identifiers.");
     }
+
+    const webhookUrl = `https://hyperinkersform.com/api/${segment}/payment`;
 
     const payload = {
       tracking_payment_id: originalPayment.id,
-      status: "voided", // Telling Next.js this transaction is getting canceled
+      status,
       paid_money: 0,
       documentId,
       collectionId,
@@ -2385,9 +2419,19 @@ export const reverseExternalFormPayment = async (
       `[WEBHOOK SYNC] Routing data reversal to [${segment.toUpperCase()}] target: ${webhookUrl}`,
     );
 
-    const response = await axios.patch(webhookUrl, payload, {
-      headers: { "Content-Type": "application/json" },
-    });
+    const response = validateOnly
+      ? await axios.post(webhookUrl, payload, {
+          headers: { "Content-Type": "application/json" },
+          timeout: 30000,
+        })
+      : await axios.patch(webhookUrl, payload, {
+          headers: { "Content-Type": "application/json" },
+          timeout: 30000,
+        });
+
+    if (response.data?.success !== true) {
+      throw new Error("Firebase payment verification or update was not confirmed.");
+    }
 
     console.log("[WEBHOOK SYNC SUCCESS]:", response.data);
     return response.data;
@@ -2401,6 +2445,7 @@ export const reverseExternalFormPayment = async (
 };
 
 export const returnPaymentRequest = async (req: Request, res: Response) => {
+  let reversalStarted = false;
   try {
     // --- AUTH & OWNER VALIDATION ---
     const { userId } = (req as any).user as { userId?: string };
@@ -2433,24 +2478,78 @@ export const returnPaymentRequest = async (req: Request, res: Response) => {
         .json({ success: false, error: "Original payment record not found." });
     }
 
-    if (originalPayment.voided) {
-      return res.status(400).json({
+    if (
+      originalPayment.voided ||
+      originalPayment.transactionType === "ReversalPending" ||
+      originalPayment.transactionType.toLowerCase().includes("return")
+    ) {
+      return res.status(409).json({
         success: false,
-        error: "Cannot process a return on a voided transaction.",
+        error: "This payment is already reversed or requires review.",
       });
     }
 
     // Determine return value: prioritize a custom partial refund amount, fallback to total processing volume
+    const originalAmount = originalPayment.totalAmount || originalPayment.amount;
     const returnAmount =
-      amount_override !== undefined
-        ? Number(amount_override)
-        : originalPayment.totalAmount || originalPayment.amount;
+      amount_override !== undefined ? Number(amount_override) : originalAmount;
+    if (
+      typeof returnAmount !== "number" ||
+      !Number.isFinite(returnAmount) ||
+      returnAmount <= 0 ||
+      typeof originalAmount !== "number" ||
+      !Number.isFinite(originalAmount) ||
+      returnAmount > originalAmount ||
+      Math.abs(returnAmount * 100 - Math.round(returnAmount * 100)) > 1e-7
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: "Refund amount must be positive, no greater than the payment, and have at most two decimal places.",
+      });
+    }
+    if (
+      originalPayment.paymentType !== "Cash" &&
+      originalPayment.paymentType !== "CashApp" &&
+      returnAmount !== originalAmount
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: "Partial card refunds are not supported. Refund the full amount.",
+      });
+    }
+
+    try {
+      await reverseExternalFormPayment(originalPayment, extra_data, "refunded", true);
+    } catch (error) {
+      console.error("Could not verify Firebase records before refund:", error);
+      return res.status(409).json({
+        success: false,
+        error: "Could not verify the original Firebase payment records. No refund was attempted.",
+      });
+    }
+
+    const claim = await prisma.trackingPayment.updateMany({
+      where: {
+        id: tracking_payment_id,
+        voided: false,
+        transactionType: originalPayment.transactionType,
+      },
+      data: { transactionType: "ReversalPending" },
+    });
+    if (claim.count !== 1) {
+      return res.status(409).json({
+        success: false,
+        error: "Another reversal is already in progress or this payment has changed.",
+      });
+    }
 
     // --- CASH/CASHAPP BYPASS RUNTIMES ---
     if (
       originalPayment.paymentType === "Cash" ||
       originalPayment.paymentType === "CashApp"
     ) {
+      reversalStarted = true;
+      await reverseExternalFormPayment(originalPayment, extra_data, "refunded");
       const updatedCashRecord = await prisma.trackingPayment.update({
         where: { id: tracking_payment_id },
         data: {
@@ -2458,9 +2557,6 @@ export const returnPaymentRequest = async (req: Request, res: Response) => {
           // If doing full refunds, you can flag an internal column or log details inside extra_data
         },
       });
-
-      // Execute standard commission or database rollback mechanisms
-      await reverseExternalFormPayment(originalPayment, extra_data);
 
       return res.json({
         success: true,
@@ -2476,6 +2572,10 @@ export const returnPaymentRequest = async (req: Request, res: Response) => {
     const { Tpn, Authkey, RegisterId } = getTerminalCredentials(targetDevice);
 
     if (!Tpn || !Authkey) {
+      await prisma.trackingPayment.update({
+        where: { id: tracking_payment_id },
+        data: { transactionType: originalPayment.transactionType },
+      });
       return res.status(500).json({
         success: false,
         error: `Missing essential terminal config (Tpn/Authkey) for identifier: ${targetDevice}`,
@@ -2523,13 +2623,10 @@ export const returnPaymentRequest = async (req: Request, res: Response) => {
       CustomFields: {},
     };
 
-    console.log(
-      "[OUTBOUND RETURN PAYLOAD TO SPINPOS]:",
-      JSON.stringify(payload, null, 2),
-    );
     console.log("=== [DEJAVOO RETURN TELEMETRY END] ===");
 
     // Post to standard production SpinPOS endpoint matrix matching your application setup
+    reversalStarted = true;
     const response = await axios.post(
       "https://spinpos.net/v2/Payment/Return",
       payload,
@@ -2538,12 +2635,16 @@ export const returnPaymentRequest = async (req: Request, res: Response) => {
 
     const dejavooResult = response.data;
 
-    console.log(
-      "[RAW INBOUND RETURN API RESPONSE]:",
-      JSON.stringify(dejavooResult, null, 2),
-    );
+    if (typeof dejavooResult?.GeneralResponse?.StatusCode !== "string" ||
+        !dejavooResult.GeneralResponse.StatusCode) {
+      throw new Error("Terminal response did not confirm the refund outcome.");
+    }
 
     if (dejavooResult?.GeneralResponse?.StatusCode !== "0000") {
+      await prisma.trackingPayment.update({
+        where: { id: tracking_payment_id },
+        data: { transactionType: originalPayment.transactionType },
+      });
       return res.status(422).json({
         success: false,
         error:
@@ -2554,21 +2655,17 @@ export const returnPaymentRequest = async (req: Request, res: Response) => {
       });
     }
 
-    // Update database logging status patterns to keep balance ledgers clean
+    await reverseExternalFormPayment(originalPayment, extra_data, "refunded");
     const updatedCardRecord = await prisma.trackingPayment.update({
       where: { id: tracking_payment_id },
       data: {
-        transactionType:
-          dejavooResult?.TransactionType ?? "ReturnedCardPayment",
+        transactionType: "ReturnedCardPayment",
         statusCode: dejavooResult?.GeneralResponse?.StatusCode,
         message: dejavooResult?.GeneralResponse?.Message,
         detailedMessage: dejavooResult?.GeneralResponse?.DetailedMessage,
         device_number: targetDevice,
       },
     });
-
-    // Strip commission calculations or update order invoice amounts down
-    await reverseExternalFormPayment(originalPayment, extra_data);
 
     return res.json({
       success: true,
@@ -2588,9 +2685,12 @@ export const returnPaymentRequest = async (req: Request, res: Response) => {
     } else {
       console.error("System Runtime Error Message:", err.message);
     }
-    return res
-      .status(500)
-      .json({ success: false, error: err.response?.data || err.message });
+    return res.status(500).json({
+      success: false,
+      error: reversalStarted
+        ? "The refund outcome or synchronization is uncertain. Do not retry; verify the terminal and payment records."
+        : "The refund could not be started. Check the payment record before retrying.",
+    });
   }
 };
 
@@ -3025,6 +3125,9 @@ export const searchSignInCustomers = async (req: Request, res: Response) => {
     if (!query || typeof query !== "string") {
       return res.status(400).json({ error: "Search query is required" });
     }
+    if (searchType === "name" && !query.trim()) {
+      return res.status(400).json({ error: "Search query is required" });
+    }
 
     let cleanedQuery = query
       .toLowerCase()
@@ -3051,6 +3154,13 @@ export const searchSignInCustomers = async (req: Request, res: Response) => {
       whereCondition = {
         phone: {
           contains: cleanedQuery,
+          mode: "insensitive",
+        },
+      };
+    } else if (searchType === "name") {
+      whereCondition = {
+        name: {
+          contains: query.trim(),
           mode: "insensitive",
         },
       };

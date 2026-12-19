@@ -32,6 +32,7 @@ import {
 } from "../controllers/management.controller";
 import { enforceDevice } from "../middleware/enforceDevice";
 import {
+  generateReceptionPaystubPreview,
   generateNicolePaystubData,
   generateYenPaystubData,
   generateZoePaystubData,
@@ -72,6 +73,7 @@ router.post("/zoe-artist", generateZoePaystubData);
 router.post("/piercing-artist", generatePaystubForNormalPiercing);
 router.post("/yen-artist", generateYenPaystubData);
 router.post("/nicole-artist", generateNicolePaystubData);
+router.post("/reception-paystub", generateReceptionPaystubPreview);
 // GET: Fetch successful transactions (statusCode "0000", Cash, CashApp) to build your management table
 router.get("/payments/paid", getPaidPayments);
 
