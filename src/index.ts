@@ -22,6 +22,7 @@ import tattooArtistPaystubPrintRoutes from "./routes/tattooArtistPaystubPrint.ro
 import coursesRoutes from "./routes/courses.routes";
 import tattooQuoteRoutes from "./routes/tattooQuote.routes";
 import newCustomerSignInRoutes from "./routes/newCustomerSignIn.routes";
+import newCustomerSignInDateRoutes from "./routes/newCustomerSignInDate.routes";
 import paymentReportV2Routes from "./routes/paymentReportV2.routes";
 import paystubGeneratorV2Routes from "./routes/paystubGeneratorV2.routes";
 import { startFormBookingAutoMatchScheduler } from "./jobs/formBookingAutoMatch";
@@ -84,6 +85,7 @@ app.use("/tattoo-artist-paystubs", tattooArtistPaystubPrintRoutes);
 app.use("/courses", coursesRoutes);
 app.use("/tattoo-quote", tattooQuoteRoutes);
 app.use("/new-customer-sign-ins", newCustomerSignInRoutes);
+app.use("/new-customer-sign-ins", newCustomerSignInDateRoutes);
 app.use("/payment-reports-v2", paymentReportV2Routes);
 app.use("/paystub-generator-v2", paystubGeneratorV2Routes);
 startFormBookingAutoMatchScheduler();

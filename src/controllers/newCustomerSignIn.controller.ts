@@ -144,6 +144,9 @@ export async function importMonthlyCustomerSignIns(req: Request, res: Response) 
 
   try {
     for (let day = 1; day <= dayCount; day++) {
+      if (day > 1) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 2000));
+      }
       todayKey = `${String(month).padStart(2, "0")}${String(day).padStart(2, "0")}${year}`;
       const serviceDate = new Date(Date.UTC(year, month - 1, day));
       stage = "fetch";

@@ -1,4 +1,4 @@
-import { PrismaClient } from "@prisma/client";
+import { Prisma, PrismaClient } from "@prisma/client";
 import dayjs from "dayjs";
 import { Request, Response } from "express";
 
@@ -16,6 +16,15 @@ const REPORT_FIELDS = [
   "cash", "card", "paid_by", "deposit_category", "appointment_id", "status",
 ] as const;
 const TRANSACTION_FIELDS = ["id", "created_at", "total", "cash", "card"] as const;
+const PAGE_SIZE = 2000;
+
+interface PaymentReportRow {
+  id: string;
+  document_id: string;
+  service_date: Date;
+  today_key: string;
+  original_response: unknown;
+}
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -60,25 +69,22 @@ export async function getPaymentReportV2(req: Request, res: Response) {
   }
 
   try {
-    const [rows, bookedAppointments] = await Promise.all([
-      prisma.newCustomerSignIn.findMany({
-        where: { service_date: { gte: start, lte: end } },
-        select: { today_key: true, original_response: true },
-        orderBy: [{ service_date: "asc" }, { document_id: "asc" }],
-      }),
-      prisma.appointment.findMany({
-        where: {
-          assignedById: { in: BOOKING_FEE_ASSIGNEES },
-          startTime: {
-            gte: dayjs(startDate).subtract(1, "day").toDate(),
-            lte: dayjs(endDate).add(1, "day").toDate(),
-          },
+    const bookedAppointments = await prisma.appointment.findMany({
+      where: {
+        assignedById: { in: BOOKING_FEE_ASSIGNEES },
+        startTime: {
+          gte: dayjs(startDate).subtract(1, "day").toDate(),
+          lte: dayjs(endDate).add(1, "day").toDate(),
         },
-        select: { id: true, customerName: true },
-      }),
-    ]);
+      },
+      select: { id: true, customerName: true },
+    });
 
-    const allData = rows.map((row) => {
+    const filteredData: Record<string, unknown>[] = [];
+    const tattooData: Record<string, unknown>[] = [];
+    let totalCountTattooFormPaid = 0;
+    let cursor: Pick<PaymentReportRow, "service_date" | "document_id" | "id"> | undefined;
+    const projectRow = (row: PaymentReportRow) => {
       const source = row.original_response;
       if (!isObject(source)) throw new Error("Invalid saved sign-in snapshot");
       if (source.status != null && typeof source.status !== "string") {
@@ -106,28 +112,59 @@ export async function getPaymentReportV2(req: Request, res: Response) {
         });
       }
       return result;
-    });
+    };
 
-    const paidData = allData.filter((item) => {
-      const status = typeof item.status === "string" ? item.status.toLowerCase() : "";
-      return status === "paid" || status === "done";
-    });
-    const tattooData = allData.filter((item) => item.color !== "piercing");
-    const filteredData = artist === "All"
-      ? paidData
-      : paidData.filter(
-          (item) => typeof item.artist === "string" &&
-            item.artist.toLowerCase() === artist.toLowerCase(),
-        );
+    for (;;) {
+      const afterCursor = cursor
+        ? Prisma.sql`AND (s."service_date", s."document_id", s."id") >
+            (${cursor.service_date}::date, ${cursor.document_id}, ${cursor.id})`
+        : Prisma.empty;
+      const rows = await prisma.$queryRaw<PaymentReportRow[]>(Prisma.sql`
+        WITH page AS MATERIALIZED (
+          SELECT s."id", s."document_id", s."service_date", s."today_key", s."original_response"
+          FROM "NewCustomerSignIn" AS s
+          WHERE s."service_date" >= ${start}::date
+            AND s."service_date" <= ${end}::date
+            ${afterCursor}
+          ORDER BY s."service_date" ASC, s."document_id" ASC, s."id" ASC
+          LIMIT ${PAGE_SIZE}
+        )
+        SELECT page."id", page."document_id", page."service_date", page."today_key",
+          CASE WHEN jsonb_typeof(page."original_response") = 'object' THEN
+            (SELECT COALESCE(jsonb_object_agg(field.key, field.value), '{}'::jsonb)
+             FROM jsonb_each(page."original_response") AS field
+             WHERE field.key IN (${Prisma.join([...REPORT_FIELDS, "transactions"])}))
+          ELSE page."original_response" END AS "original_response"
+        FROM page
+        ORDER BY page."service_date" ASC, page."document_id" ASC, page."id" ASC
+      `);
+
+      for (const row of rows) {
+        const item = projectRow(row);
+        const status = typeof item.status === "string" ? item.status.toLowerCase() : "";
+        if (
+          (status === "paid" || status === "done") &&
+          (artist === "All" ||
+            (typeof item.artist === "string" && item.artist.toLowerCase() === artist.toLowerCase()))
+        ) {
+          filteredData.push(item);
+        }
+        if (item.color !== "piercing") {
+          tattooData.push(item);
+          if (item.status === "paid" || item.status === "done") totalCountTattooFormPaid++;
+        }
+      }
+      if (rows.length < PAGE_SIZE) break;
+      const last = rows[rows.length - 1];
+      cursor = { service_date: last.service_date, document_id: last.document_id, id: last.id };
+    }
 
     return res.json({
       data: filteredData,
       bookedAppointments,
       count: {
         totalCountTattooForm: tattooData.length,
-        totalCountTattooFormPaid: tattooData.filter(
-          (item) => item.status === "paid" || item.status === "done",
-        ).length,
+        totalCountTattooFormPaid,
       },
       tattooData,
     });

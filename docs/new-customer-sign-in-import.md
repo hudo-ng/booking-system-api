@@ -8,6 +8,18 @@ account:
 { "year": 2026, "month": 1 }
 ```
 
+For one date, use the separate owner-only endpoint
+`POST /new-customer-sign-ins/import-date`:
+
+```json
+{ "date": "2026-03-13" }
+```
+
+It uses the same snapshot and duplicate rules as the monthly import and writes
+the day atomically in batches. On failure it returns the `stage`, batch number,
+and Prisma error code or SQLSTATE when available; these contain no source records.
+Retrying a successful date skips existing snapshots rather than refreshing them.
+
 Apply both `NewCustomerSignIn` migrations to the intended database before using
 the endpoint. `prisma migrate deploy` applies **all** pending migrations, not
 just these; review them and the database target first.
@@ -18,6 +30,9 @@ is `(today_key, document_id)`. Repeating a month skips existing snapshots; it
 does not refresh them if the source changes. It enriches rows created by the
 earlier importer and adds missing related transactions from their saved
 snapshots, including for records no longer returned by the source.
+Monthly imports wait two seconds between days. This reduces request frequency
+but adds 54–60 seconds per month and does not guarantee a database failure or
+HTTP timeout will be avoided.
 
 The original fetching response remains available in `original_response`,
 including fields and monetary values that could not be mapped to columns.
@@ -34,6 +49,9 @@ It only includes imported dates and will not automatically include new visits
 or later changes to existing visits.
 The tab's latest imported sign-in date is the newest `service_date` in the
 table, not a guarantee that earlier dates are complete or up to date.
+Payment V2 reads the requested range in batches; wait for imports to finish
+before generating a report, since concurrent imports may not appear in it.
+Large date ranges still produce large responses and can take time to load.
 
 Generator V2 uses imported sign-ins for payroll calculations. Compare it with
 the original Generator before relying on its results: missing dates cannot be
