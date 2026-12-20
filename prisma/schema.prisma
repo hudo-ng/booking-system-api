@@ -429,6 +429,115 @@ model PaymentReversal {
   @@index([createdAt, id])
 }
 
+model NewCustomerSignIn {
+  id                 String   @id @default(uuid())
+  today_key          String
+  document_id        String
+  service_date       DateTime @db.Date
+  service            String?
+  status             String?
+  artist             String?
+  first_name         String?
+  last_name          String?
+  name               String?
+  phone              String?
+  email              String?
+  appointment_id     String?
+  color              String?
+  dob                String?
+  date_of_birth      String?
+  age                String?
+  phone_number       String?
+  address_one        String?
+  address_two        String?
+  city               String?
+  state              String?
+  postal_code        String?
+  license_number     String?
+  photo_id           String?
+  legacy_photo_id    String?
+  parent_photo_id    String?
+  legacy_parent_id   String?
+  signature          String?
+  image_pdf_page     String?
+  tattoo_style       String?
+  quantity_of_piercing String?
+  medical_condition  String?
+  allergies          String?
+  listed_medicine    String?
+  signed_date        String?
+  source_created_at  String?
+  source_updated_at  Json?
+  source_document_id String?
+  source_today_key   String?
+  deposit_category   String?
+  deposit_has_been_used Boolean?
+  deposit_will_be_applied Boolean?
+  selected_jewelry   String?
+  is_promotion_selected Boolean?
+  proof_image        String?
+  parent_signature   String?
+  name_of_parent     String?
+  country_of         String?
+  comeback_service   String?
+  proof_of_signaure  String?
+  has_sent_aftercare Boolean?
+  flag_warning       Boolean?
+  paid_by            String?
+  tracking_payment_id String?
+  cash_id            String?
+  card_id            String?
+  terminal           String?
+  completed_photo_urls Json?
+  new_location_of_piercing Json?
+  tracking_cart      Json?
+  price              Decimal? @db.Decimal(20, 4)
+  price_jewelry      Decimal? @db.Decimal(20, 4)
+  price_saline       Decimal? @db.Decimal(20, 4)
+  price_service      Decimal? @db.Decimal(20, 4)
+  expected_final_payment Decimal? @db.Decimal(20, 4)
+  paid_money         Decimal? @db.Decimal(20, 4)
+  deposit            Decimal? @db.Decimal(20, 4)
+  cash               Decimal? @db.Decimal(20, 4)
+  card               Decimal? @db.Decimal(20, 4)
+  tip                Decimal? @db.Decimal(20, 4)
+  tip_cash           Decimal? @db.Decimal(20, 4)
+  tax_total          Decimal? @db.Decimal(20, 4)
+  tax_jewelry        Decimal? @db.Decimal(20, 4)
+  tax_saline         Decimal? @db.Decimal(20, 4)
+  original_response  Json
+  imported_at        DateTime @default(now())
+  mapping_version    Int      @default(1)
+  transactions       NewCustomerSignInTransaction[]
+
+  @@unique([today_key, document_id])
+  @@index([service_date])
+  @@index([appointment_id])
+}
+
+model NewCustomerSignInTransaction {
+  id                  String @id @default(uuid())
+  customer_sign_in_id String
+  source_index        Int
+  source_id           String?
+  cash                Decimal? @db.Decimal(20, 4)
+  card                Decimal? @db.Decimal(20, 4)
+  tip                 Decimal? @db.Decimal(20, 4)
+  tip_cash            Decimal? @db.Decimal(20, 4)
+  total               Decimal? @db.Decimal(20, 4)
+  paid_by             String?
+  tracking_payment_id String?
+  cash_id             String?
+  card_id             String?
+  terminal            String?
+  source_created_at   Json?
+  original_transaction Json
+  customer_sign_in    NewCustomerSignIn @relation(fields: [customer_sign_in_id], references: [id], onDelete: Cascade)
+
+  @@unique([customer_sign_in_id, source_index])
+  @@index([tracking_payment_id])
+}
+
 model SignInCustomer {
   id                String   @id @default(uuid())
   name              String

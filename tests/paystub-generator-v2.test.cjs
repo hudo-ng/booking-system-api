@@ -1,0 +1,242 @@
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const { createRequire } = require("node:module");
+const path = require("node:path");
+const test = require("node:test");
+const ts = require("typescript");
+
+const sales = {
+  "06252026": [
+    { id: "t1", artist: "Sam", status: "paid", color: "black", firstName: "A", lastName: "Customer", paid_money: 100, deposit: 20, deposit_has_been_used: true, tip: 10, appointment_id: "booked", transactions: [{ cash: 20 }, { card: 80 }] },
+    { id: "p1", artist: "Zoe", status: "done", color: "piercing", firstName: "B", lastName: "Customer", price: 40, priceJewelry: 20, priceSaline: 5, tip: 3, paid_by: "card", card: 70, tracking_payment_id: "tracking" },
+    { id: "n1", artist: "Nicole", status: "paid", color: "piercing", firstName: "C", lastName: "Customer", price: 80, priceJewelry: 30, priceSaline: 10, tip: 8, paid_by: "cash" },
+    { id: "y1", artist: "Yen", status: "paid", color: "piercing", firstName: "D", lastName: "*Customer", price: 20, priceJewelry: 10, priceSaline: 5, tip: 2, signedDate: "2026-06-25T10:00:00", paid_by: "cash-app" },
+    { id: "ignore", artist: "Sam", status: "pending", color: "black", paid_money: 999 },
+  ],
+  "06262026": [
+    { id: "n2", artist: "Nicole", status: "paid", color: "piercing", firstName: "E", lastName: "Customer", price: 90, priceJewelry: 10, tip: 4, paid_by: "card", card: 100 },
+    { id: "t2", artist: "Sam", status: "done", color: "black", firstName: "F", lastName: "Customer", paid_money: "50", deposit: 10, deposit_has_been_used: false, tip: 5 },
+  ],
+};
+
+function harness({ v2, failSales = false, failPromotion = false } = {}) {
+  const savedReceipts = [];
+  const receiptHtml = [];
+  const receiptFiles = [];
+  const calls = [];
+  const users = {
+    owner: { id: "owner", isOwner: true },
+    tattoo: { id: "tattoo", name: "Sam", email: "sam@example.test", commission_service: 0.4 },
+    piercing: { id: "piercing", name: "Zoe", wage: 13.5, commission_piercing: 0.1, commission_service: 0.1, commission_jewelry: 0.2, commission_saline: 0.1 },
+    reception: { id: "reception", name: "Reception", position: "receptionist", wage: 10, new_wage: 12, bonus_wage: 0, extra_hour_wage: 10, booking_comission: 0.01 },
+  };
+  const prisma = {
+    user: {
+      findUnique: async ({ where }) => users[where.id] || null,
+      findFirst: async ({ where }) => users[where.id] || null,
+    },
+    newCustomerSignIn: {
+      findMany: async (args) => {
+        if (failSales) throw new Error("database unavailable");
+        assert.deepEqual(args.orderBy, [{ service_date: "asc" }, { document_id: "asc" }]);
+        const { gte, lte } = args.where.service_date;
+        return Object.entries(sales).flatMap(([today_key, records]) => {
+          const date = new Date(`${today_key.slice(4)}-${today_key.slice(0, 2)}-${today_key.slice(2, 4)}T00:00:00Z`);
+          return date >= gte && date <= lte
+            ? records.map((original_response) => ({ today_key, original_response }))
+            : [];
+        });
+      },
+    },
+    appointment: { findMany: async () => [{ id: "booked" }] },
+    trackingPayment: { findMany: async () => [{ createdAt: new Date("2026-06-25T18:00:00Z") }] },
+    review: { count: async () => 1 },
+    paystub: { findMany: async () => [] },
+    workSchedule: { findMany: async () => [] },
+    contentBonus: { findMany: async () => [] },
+    workShift: { findMany: async () => [] },
+    tattooArtistPaystubPrint: { create: async ({ data }) => { savedReceipts.push(data); return { pdf: data.pdf }; } },
+  };
+  const mocks = {
+    "@prisma/client": { PrismaClient: class { constructor() { return prisma; } } },
+    axios: {
+      post: async (url, { endDate }) => {
+        calls.push(url);
+        if (url.endsWith("/promotion")) {
+          if (failPromotion) throw new Error("clock-in unavailable");
+          return { data: { success: true, data: { Zoe: { fullTimestamp: `${endDate === "06252026" ? "2026-06-25" : "2026-06-26"}T09:00:00-05:00` } } } };
+        }
+        assert.equal(v2, false, "V2 must not call the legacy sign-in endpoint");
+        return { data: { data: sales[endDate] || [] } };
+      },
+    },
+    "../services/paystub.service": {
+      getReceptionWeekData: async () => ({ user: users.reception, totalHours: 8, totalWorkDays: 1 }),
+    },
+    "../utils/imagekit": { imageKit: { upload: async ({ fileName }) => {
+      receiptFiles.push(fileName);
+      return { url: "https://example.test/receipt.pdf" };
+    } } },
+    puppeteer: { launch: async () => ({
+      newPage: async () => ({ setViewport: async () => {}, setContent: async (html) => { receiptHtml.push(html); }, evaluate: async () => 100, pdf: async () => Buffer.from("pdf") }),
+      close: async () => {},
+    }) },
+    "../config": {},
+    "../utils/sms": {},
+    "../utils/time": {},
+    "../utils/utils": {},
+    "../services/formBookingMatcher": {},
+  };
+  const cache = new Map();
+  function load(relative) {
+    const file = path.resolve(__dirname, "..", "src", relative);
+    if (cache.has(file)) return cache.get(file);
+    const source = ts.transpileModule(readFileSync(file, "utf8"), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, esModuleInterop: true },
+    }).outputText;
+    const nativeRequire = createRequire(file);
+    const localRequire = (name) => {
+      if (Object.hasOwn(mocks, name)) return mocks[name];
+      if (name === "./paystubGeneratorV2Sales") return load(path.join("controllers", "paystubGeneratorV2Sales.ts"));
+      if (name === "../utils/piercingPaymentBreakdown") return load(path.join("utils", "piercingPaymentBreakdown.ts"));
+      return nativeRequire(name);
+    };
+    const module = { exports: {} };
+    new Function("require", "module", "exports", "console", source)(
+      localRequire, module, module.exports, { log() {}, warn() {}, error() {} },
+    );
+    cache.set(file, module.exports);
+    return module.exports;
+  }
+  const auth = load(path.join("controllers", v2 ? "paystubGeneratorV2Auth.controller.ts" : "auth.controller.ts"));
+  const management = load(path.join("controllers", v2 ? "paystubGeneratorV2Management.controller.ts" : "management.controller.ts"));
+  return {
+    controllers: {
+      tattoo: management[v2 ? "generateTattooPaystubV2" : "requestTattooArtistPaymentByUserId"],
+      piercing: management[v2 ? "generatePiercingPaystubV2" : "generatePaystubForNormalPiercing"],
+      yen: auth[v2 ? "generateYenPaystubDataV2" : "generateYenPaystubData"],
+      nicole: auth[v2 ? "generateNicolePaystubDataV2" : "generateNicolePaystubData"],
+      reception: auth[v2 ? "generateReceptionPaystubPreviewV2" : "generateReceptionPaystubPreview"],
+    },
+    savedReceipts,
+    receiptHtml,
+    receiptFiles,
+    calls,
+  };
+}
+
+async function run(controller, body) {
+  const res = {
+    statusCode: 200,
+    status(code) { this.statusCode = code; return this; },
+    json(value) { this.body = value; return this; },
+  };
+  await controller({ body, user: { userId: "owner" } }, res);
+  return res;
+}
+
+const period = { start_date: "2026-06-25", end_date: "2026-06-26" };
+const requests = {
+  tattoo: { ...period, user_id: "tattoo" },
+  piercing: { ...period, userId: "piercing" },
+  yen: period,
+  nicole: period,
+  reception: { ...period, userId: "reception" },
+};
+
+for (const name of Object.keys(requests)) {
+  test(`${name} V2 matches the legacy payroll calculation for equivalent data`, async () => {
+    const legacy = harness({ v2: false });
+    const v2 = harness({ v2: true });
+    const original = await run(legacy.controllers[name], requests[name]);
+    const result = await run(v2.controllers[name], requests[name]);
+    assert.equal(original.statusCode, 200);
+    assert.equal(result.statusCode, 200);
+    assert.deepEqual(result.body, original.body);
+    assert.ok(v2.calls.every((url) => url.endsWith("/promotion")));
+    assert.equal(v2.savedReceipts.length, name === "tattoo" ? 1 : 0);
+    if (name === "tattoo") {
+      assert.match(v2.receiptHtml[0], /GENERATOR V2 - IMPORTED SIGN-INS/);
+      assert.match(v2.receiptFiles[0], /^tattoo_receipt_v2_/);
+    }
+  });
+}
+
+test("V2 payroll reports fail rather than treating database errors as zero sales", async () => {
+  const v2 = harness({ v2: true, failSales: true });
+  for (const name of Object.keys(requests)) {
+    assert.equal((await run(v2.controllers[name], requests[name])).statusCode, 500, name);
+  }
+  assert.equal(v2.savedReceipts.length, 0);
+});
+
+test("piercing V2 fails when the clock-in source is unavailable", async () => {
+  const v2 = harness({ v2: true, failPromotion: true });
+  assert.equal((await run(v2.controllers.piercing, requests.piercing)).statusCode, 500);
+});
+
+test("Generator V2 routes enforce owner access and a valid date range", async () => {
+  const file = path.resolve(__dirname, "..", "src", "routes", "paystubGeneratorV2.routes.ts");
+  const compiled = ts.transpileModule(readFileSync(file, "utf8"), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, esModuleInterop: true },
+  }).outputText;
+  let middleware;
+  let isOwner = false;
+  const router = {
+    use: (...handlers) => { middleware = handlers; },
+    post: () => {},
+  };
+  const mocks = {
+    express: { Router: () => router },
+    "@prisma/client": {
+      PrismaClient: class {
+        constructor() { return { user: { findUnique: async () => ({ isOwner }) } }; }
+      },
+    },
+    "../middleware/auth": { authenticate() {}, authorize: () => () => {} },
+    "../middleware/enforceDevice": { enforceDevice() {} },
+    "../controllers/paystubGeneratorV2Auth.controller": {},
+    "../controllers/paystubGeneratorV2Management.controller": {},
+  };
+  const nativeRequire = createRequire(file);
+  const module = { exports: {} };
+  new Function("require", "module", "exports", "console", compiled)(
+    (name) => Object.hasOwn(mocks, name) ? mocks[name] : nativeRequire(name),
+    module, module.exports, { error() {} },
+  );
+  const response = () => ({
+    statusCode: 200,
+    status(code) { this.statusCode = code; return this; },
+    sendStatus(code) { this.statusCode = code; return this; },
+    json(value) { this.body = value; return this; },
+  });
+  let nextCalled = false;
+  const next = () => { nextCalled = true; };
+  const ownerGuard = middleware[3];
+  const validatePeriod = middleware[4];
+  let res = response();
+  await ownerGuard({ user: { userId: "employee" } }, res, next);
+  assert.equal(res.statusCode, 403);
+  assert.equal(nextCalled, false);
+
+  isOwner = true;
+  res = response();
+  await ownerGuard({ user: { userId: "owner" } }, res, next);
+  assert.equal(nextCalled, true);
+
+  for (const body of [
+    { start_date: "2026-02-30", end_date: "2026-03-01" },
+    { start_date: "2026-06-26", end_date: "2026-06-25" },
+    { start_date: "2026-06-25" },
+  ]) {
+    res = response();
+    nextCalled = false;
+    validatePeriod({ body }, res, next);
+    assert.equal(res.statusCode, 400);
+    assert.equal(nextCalled, false);
+  }
+  res = response();
+  nextCalled = false;
+  validatePeriod({ body: period }, res, next);
+  assert.equal(nextCalled, true);
+});

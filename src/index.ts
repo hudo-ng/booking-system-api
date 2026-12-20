@@ -21,6 +21,9 @@ import jewelryRouter from "./routes/jewelry.routes";
 import tattooArtistPaystubPrintRoutes from "./routes/tattooArtistPaystubPrint.routes";
 import coursesRoutes from "./routes/courses.routes";
 import tattooQuoteRoutes from "./routes/tattooQuote.routes";
+import newCustomerSignInRoutes from "./routes/newCustomerSignIn.routes";
+import paymentReportV2Routes from "./routes/paymentReportV2.routes";
+import paystubGeneratorV2Routes from "./routes/paystubGeneratorV2.routes";
 import { startFormBookingAutoMatchScheduler } from "./jobs/formBookingAutoMatch";
 import { startAppointmentSmsReminderScheduler } from "./jobs/appointmentSmsReminders";
 
@@ -80,6 +83,9 @@ app.use("/jewelry", jewelryRouter);
 app.use("/tattoo-artist-paystubs", tattooArtistPaystubPrintRoutes);
 app.use("/courses", coursesRoutes);
 app.use("/tattoo-quote", tattooQuoteRoutes);
+app.use("/new-customer-sign-ins", newCustomerSignInRoutes);
+app.use("/payment-reports-v2", paymentReportV2Routes);
+app.use("/paystub-generator-v2", paystubGeneratorV2Routes);
 startFormBookingAutoMatchScheduler();
 startAppointmentSmsReminderScheduler();
 app.get("/", (req: Request, res: Response) => {
