@@ -538,6 +538,28 @@ model NewCustomerSignInTransaction {
   @@index([tracking_payment_id])
 }
 
+model CustomerSignInV2Payment {
+  id           String   @id
+  request_hash String?
+  status       String   @default("pending")
+  result       Json?
+  created_at   DateTime @default(now())
+
+  @@index([created_at])
+}
+
+model CustomerSignInV2Completion {
+  id           String   @id
+  today_key    String
+  document_id  String
+  request_hash String?
+  status       String   @default("pending")
+  result       Json?
+  created_at   DateTime @default(now())
+
+  @@index([created_at])
+}
+
 model SignInCustomer {
   id                String   @id @default(uuid())
   name              String
