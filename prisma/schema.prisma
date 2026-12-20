@@ -415,6 +415,18 @@ model TrackingPayment {
   customer_phone      String?
   jewelry_price       Float?
   device_number       String?  @default("terminal_1")
+  reversal            PaymentReversal?
+}
+
+model PaymentReversal {
+  id                String          @id @default(uuid())
+  trackingPaymentId String          @unique
+  trackingPayment   TrackingPayment @relation(fields: [trackingPaymentId], references: [id])
+  type              String
+  amount            Float
+  createdAt         DateTime        @default(now())
+
+  @@index([createdAt, id])
 }
 
 model SignInCustomer {

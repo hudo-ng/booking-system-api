@@ -2211,6 +2211,19 @@ export const voidPaymentRequest = async (req: Request, res: Response) => {
         .json({ success: false, error: "This payment is already reversed or requires review." });
     }
 
+    const voidAmount = originalPayment.totalAmount ?? originalPayment.amount;
+    if (
+      typeof voidAmount !== "number" ||
+      !Number.isFinite(voidAmount) ||
+      voidAmount <= 0 ||
+      Math.abs(voidAmount * 100 - Math.round(voidAmount * 100)) > 1e-7
+    ) {
+      return res.status(409).json({
+        success: false,
+        error: "The original payment amount is invalid. No void was attempted.",
+      });
+    }
+
     try {
       await reverseExternalFormPayment(originalPayment, extra_data, "voided", true);
     } catch (error) {
@@ -2245,7 +2258,11 @@ export const voidPaymentRequest = async (req: Request, res: Response) => {
       await reverseExternalFormPayment(originalPayment, extra_data);
       const updatedCashRecord = await prisma.trackingPayment.update({
         where: { id: tracking_payment_id },
-        data: { voided: true, transactionType: "VoidedPayment" },
+        data: {
+          voided: true,
+          transactionType: "VoidedPayment",
+          reversal: { create: { type: "voided", amount: voidAmount } },
+        },
       });
       return res.json({
         success: true,
@@ -2298,7 +2315,7 @@ export const voidPaymentRequest = async (req: Request, res: Response) => {
       TransactionNumber: originalPayment.transactionNumber || undefined,
 
       // Match the exact processing authorization amount string ($1.03)
-      Amount: originalPayment.totalAmount || originalPayment.amount,
+      Amount: voidAmount,
 
       PrintReceipt: "No",
       GetReceipt: "No",
@@ -2348,6 +2365,7 @@ export const voidPaymentRequest = async (req: Request, res: Response) => {
         message: dejavooResult?.GeneralResponse?.Message,
         detailedMessage: dejavooResult?.GeneralResponse?.DetailedMessage,
         device_number: targetDevice,
+        reversal: { create: { type: "voided", amount: voidAmount } },
       },
     });
 
@@ -2554,7 +2572,7 @@ export const returnPaymentRequest = async (req: Request, res: Response) => {
         where: { id: tracking_payment_id },
         data: {
           transactionType: "ReturnedPayment",
-          // If doing full refunds, you can flag an internal column or log details inside extra_data
+          reversal: { create: { type: "refunded", amount: returnAmount } },
         },
       });
 
@@ -2664,6 +2682,7 @@ export const returnPaymentRequest = async (req: Request, res: Response) => {
         message: dejavooResult?.GeneralResponse?.Message,
         detailedMessage: dejavooResult?.GeneralResponse?.DetailedMessage,
         device_number: targetDevice,
+        reversal: { create: { type: "refunded", amount: returnAmount } },
       },
     });
 

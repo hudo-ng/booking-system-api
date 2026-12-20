@@ -87,6 +87,7 @@ test("card reversals confirm synchronization before reporting success", async ()
     assert.equal(res.body.success, true);
     assert.deepEqual(state.calls.map(([kind]) => kind), ["preflight", "terminal", "sync"]);
     assert.equal(state.calls[2][1].status, status);
+    assert.deepEqual(state.payment.reversal, { create: { type: status, amount: 100 } });
     const second = state.response();
     await state.handlers[handler](state.request, second);
     assert.equal(second.statusCode, 409);
@@ -115,6 +116,7 @@ test("terminal rejection releases the claim, while unknown or unsynchronized out
     await state.handlers.returnPaymentRequest(state.request, res);
     assert.equal(res.statusCode, expectedStatus);
     assert.equal(state.payment.transactionType, expectedType);
+    assert.equal(state.payment.reversal, undefined);
     if (expectedType === "ReversalPending") {
       assert.match(res.body.error, /Do not retry/);
       const again = state.response();
@@ -144,4 +146,5 @@ test("partial cash refunds synchronize the refund status without contacting the 
   assert.equal(res.body.refundedAmount, 25);
   assert.deepEqual(state.calls.map(([kind]) => kind), ["preflight", "sync"]);
   assert.equal(state.calls[1][1].status, "refunded");
+  assert.deepEqual(state.payment.reversal, { create: { type: "refunded", amount: 25 } });
 });

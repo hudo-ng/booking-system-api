@@ -34,9 +34,11 @@ import {
   fetchAllVisitByPhone,
 } from "../controllers/auth.controller";
 import { getAllMiniPhoto } from "../controllers/management.controller";
+import { getPaymentReversalHistory } from "../controllers/paymentReversalHistory.controller";
 
 const router = express.Router();
 
+router.get("/payment-reversals", getPaymentReversalHistory);
 router.post("/register", register);
 router.post("/login", login);
 router.post("/admin-login", adminLoginWithoutDevice);
