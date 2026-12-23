@@ -27,6 +27,7 @@ import paymentReportV2Routes from "./routes/paymentReportV2.routes";
 import paystubGeneratorV2Routes from "./routes/paystubGeneratorV2.routes";
 import { startFormBookingAutoMatchScheduler } from "./jobs/formBookingAutoMatch";
 import { startAppointmentSmsReminderScheduler } from "./jobs/appointmentSmsReminders";
+import { startDailyCustomerSignInImportScheduler } from "./jobs/dailyCustomerSignInImport";
 
 const app = express();
 
@@ -90,6 +91,7 @@ app.use("/payment-reports-v2", paymentReportV2Routes);
 app.use("/paystub-generator-v2", paystubGeneratorV2Routes);
 startFormBookingAutoMatchScheduler();
 startAppointmentSmsReminderScheduler();
+startDailyCustomerSignInImportScheduler();
 app.get("/", (req: Request, res: Response) => {
   res.send("Hello from express");
 });

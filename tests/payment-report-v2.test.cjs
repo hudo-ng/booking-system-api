@@ -41,6 +41,32 @@ function createControllers(rows = fixtures, { failLatest = false } = {}) {
   const appointment = [{ id: "booking", customerName: "Example" }];
   const dateOf = (row) =>
     new Date(`${row.today_key.slice(4)}-${row.today_key.slice(0, 2)}-${row.today_key.slice(2, 4)}T00:00:00Z`);
+  const toColumns = (row) => {
+    if (row.columns) return { ...row.columns, service_date: dateOf(row) };
+    const source = row.original_response ?? {};
+    const decimal = (value) => value == null ? null : new Prisma.Decimal(value);
+    return {
+      id: row.id ?? row.document_id, document_id: row.document_id,
+      today_key: row.today_key, service_date: dateOf(row),
+      color: source.color ?? null, status: source.status ?? null, artist: source.artist ?? null,
+      first_name: source.firstName ?? null, last_name: source.lastName ?? null,
+      phone_number: source.phoneNumber ?? null, phone: source.phoneNumber ?? source.phone ?? null,
+      signed_date: source.signedDate ?? null, appointment_id: source.appointment_id ?? null,
+      paid_by: source.paid_by ?? null, deposit_category: source.deposit_category ?? null,
+      deposit_has_been_used: source.deposit_has_been_used ?? null,
+      price: decimal(source.price), price_jewelry: decimal(source.priceJewelry),
+      price_saline: decimal(source.priceSaline), price_service: source.priceService ?? null,
+      tax_total: decimal(source.taxTotal), tax_jewelry: decimal(source.taxJewelry),
+      tax_saline: decimal(source.taxSaline), tip: decimal(source.tip),
+      paid_money: decimal(source.paid_money), deposit: decimal(source.deposit),
+      cash: decimal(source.cash), card: decimal(source.card),
+      transactions: (source.transactions ?? []).map((transaction) => ({
+        source_id: transaction.id ?? null, source_created_at: transaction.created_at ?? null,
+        total: decimal(transaction.total), cash: decimal(transaction.cash), card: decimal(transaction.card),
+      })),
+    };
+  };
+  const columnQueries = [];
   const withConnection = async (fn) => {
     activeQueries++;
     maxActiveQueries = Math.max(maxActiveQueries, activeQueries);
@@ -54,6 +80,24 @@ function createControllers(rows = fixtures, { failLatest = false } = {}) {
   };
   const prisma = {
     newCustomerSignIn: {
+      findMany: async (args) => withConnection(() => {
+        columnQueries.push(args);
+        assert.equal("original_response" in args.select, false);
+        assert.equal("original_transaction" in args.select.transactions.select, false);
+        const cursor = args.where.OR && {
+          date: args.where.OR[0].service_date.gt,
+          document: args.where.OR[1].document_id.gt,
+          id: args.where.OR[2].id.gt,
+        };
+        return rows.map(toColumns).filter((row) =>
+          row.service_date >= args.where.service_date.gte && row.service_date <= args.where.service_date.lte &&
+          (!cursor || row.service_date > cursor.date ||
+            (row.service_date.getTime() === cursor.date.getTime() &&
+              (row.document_id > cursor.document ||
+                (row.document_id === cursor.document && row.id > cursor.id)))),
+        ).sort((a, b) => a.service_date - b.service_date ||
+          a.document_id.localeCompare(b.document_id) || a.id.localeCompare(b.id)).slice(0, args.take);
+      }),
       findFirst: async (args) => {
         if (failLatest) throw new Error("Database unavailable");
         assert.deepEqual(args, {
@@ -120,6 +164,7 @@ function createControllers(rows = fixtures, { failLatest = false } = {}) {
     latest: load("../src/controllers/paymentReportV2.controller.ts").getLatestPaymentReportDate,
     legacy: load("../src/controllers/workShift.controller.ts").getPaymentReport,
     getQueries: () => queries,
+    getColumnQueries: () => columnQueries,
     getMaxActiveQueries: () => maxActiveQueries,
   };
 }
@@ -201,9 +246,63 @@ test("V2 rejects invalid dates and missing artists before querying", async () =>
     { startDate: "2026-02-30", endDate: "2026-03-01", artist: "All" },
     { startDate: "2026-01-03", endDate: "2026-01-01", artist: "All" },
     { startDate: "2026-01-01", endDate: "2026-01-02" },
+    { startDate: "2026-01-01", endDate: "2026-01-02", artist: "All", data_source: "other" },
   ]) {
     assert.equal((await run(v2, body)).statusCode, 400);
   }
+  assert.equal(getQueries().length, 0);
+});
+
+test("columns test mode reads mapped sign-ins and transactions without snapshots", async () => {
+  const columns = {
+    id: "database-id", document_id: "source-id", today_key: "01012026",
+    status: "paid", color: "piercing", artist: "Nicole", first_name: "Example", last_name: null,
+    phone_number: null, phone: "example", signed_date: null, appointment_id: null,
+    paid_by: "card", deposit_category: null, deposit_has_been_used: null,
+    price: new Prisma.Decimal("40.25"), price_jewelry: null, price_saline: null,
+    price_service: "Service($40.25)", tax_total: null, tax_jewelry: null, tax_saline: null,
+    tip: null, paid_money: new Prisma.Decimal("25"), deposit: null,
+    cash: null, card: new Prisma.Decimal("25"),
+    transactions: [{
+      source_id: "payment", source_created_at: { _seconds: 1 },
+      total: new Prisma.Decimal("25"), cash: null, card: new Prisma.Decimal("25"),
+    }],
+  };
+  const row = { today_key: "01012026", document_id: "source-id", columns };
+  Object.defineProperty(row, "original_response", { get() { throw new Error("Snapshot accessed"); } });
+  const { v2, getQueries, getColumnQueries } = createControllers([row]);
+  const result = await run(v2, {
+    startDate: "2026-01-01", endDate: "2026-01-01", artist: "Nicole", data_source: "columns",
+  });
+  assert.equal(result.statusCode, 200);
+  assert.equal(result.body.data_source, "columns");
+  assert.deepEqual(result.body.data, [{
+    id: "source-id", created_at: "01012026", status: "paid", color: "piercing", artist: "Nicole",
+    firstName: "Example", phone: "example", paid_by: "card", priceService: "Service($40.25)",
+    price: 40.25, paid_money: 25, card: 25,
+    transactions: [{ id: "payment", created_at: { _seconds: 1 }, total: 25, card: 25 }],
+  }]);
+  assert.equal("deposit" in result.body.data[0], false);
+  assert.equal(getQueries().length, 0);
+  assert.equal(getColumnQueries().length, 1);
+});
+
+test("columns test mode paginates without skipping or duplicating records", async () => {
+  const rows = Array.from({ length: 2101 }, (_, index) => {
+    const document_id = String(index).padStart(4, "0");
+    return {
+      today_key: index < 2050 ? "01012026" : "01022026", document_id,
+      original_response: { status: "paid", color: "black", artist: "Zoe", price: index },
+    };
+  });
+  const { v2, getQueries, getColumnQueries } = createControllers(rows);
+  const result = await run(v2, {
+    startDate: "2026-01-01", endDate: "2026-01-02", artist: "All", data_source: "columns",
+  });
+  assert.equal(result.statusCode, 200);
+  assert.deepEqual(result.body.data.map((item) => item.id), rows.map((row) => row.document_id));
+  assert.equal(result.body.count.totalCountTattooFormPaid, 2101);
+  assert.equal(getColumnQueries().length, 2);
   assert.equal(getQueries().length, 0);
 });
 

@@ -4,10 +4,11 @@ const { createRequire } = require("node:module");
 const path = require("node:path");
 const test = require("node:test");
 const ts = require("typescript");
+const { Prisma } = require("@prisma/client");
 
 const sales = {
   "06252026": [
-    { id: "t1", artist: "Sam", status: "paid", color: "black", firstName: "A", lastName: "Customer", paid_money: 100, deposit: 20, deposit_has_been_used: true, tip: 10, appointment_id: "booked", transactions: [{ cash: 20 }, { card: 80 }] },
+    { id: "t1", artist: "Sam", status: "paid", color: "black", firstName: "A", lastName: "Customer", paid_money: 100, deposit: 20, deposit_has_been_used: true, tip: 10, appointment_id: "booked", transactions: [{ cash: 20 }, { card: 80 }, { cash: 10, voided: true }] },
     { id: "p1", artist: "Zoe", status: "done", color: "piercing", firstName: "B", lastName: "Customer", price: 40, priceJewelry: 20, priceSaline: 5, tip: 3, paid_by: "card", card: 70, tracking_payment_id: "tracking" },
     { id: "n1", artist: "Nicole", status: "paid", color: "piercing", firstName: "C", lastName: "Customer", price: 80, priceJewelry: 30, priceSaline: 10, tip: 8, paid_by: "cash" },
     { id: "y1", artist: "Yen", status: "paid", color: "piercing", firstName: "D", lastName: "*Customer", price: 20, priceJewelry: 10, priceSaline: 5, tip: 2, signedDate: "2026-06-25T10:00:00", paid_by: "cash-app" },
@@ -19,7 +20,7 @@ const sales = {
   ],
 };
 
-function harness({ v2, failSales = false, failPromotion = false } = {}) {
+function harness({ v2, failSales = false, failPromotion = false, oldMapping = false } = {}) {
   const savedReceipts = [];
   const receiptHtml = [];
   const receiptFiles = [];
@@ -39,11 +40,30 @@ function harness({ v2, failSales = false, failPromotion = false } = {}) {
       findMany: async (args) => {
         if (failSales) throw new Error("database unavailable");
         assert.deepEqual(args.orderBy, [{ service_date: "asc" }, { document_id: "asc" }]);
+        assert.equal(args.select.original_response, undefined);
+        assert.equal(args.select.transactions.select.original_transaction, undefined);
         const { gte, lte } = args.where.service_date;
+        const decimal = (value) => value == null ? null : new Prisma.Decimal(value);
         return Object.entries(sales).flatMap(([today_key, records]) => {
           const date = new Date(`${today_key.slice(4)}-${today_key.slice(0, 2)}-${today_key.slice(2, 4)}T00:00:00Z`);
           return date >= gte && date <= lte
-            ? records.map((original_response) => ({ today_key, original_response }))
+            ? records.map((source) => ({
+              today_key, document_id: source.id, mapping_version: oldMapping ? 1 : 2,
+              status: source.status ?? null, artist: source.artist ?? null, color: source.color ?? null,
+              first_name: source.firstName ?? null, last_name: source.lastName ?? null,
+              signed_date: source.signedDate ?? null, appointment_id: source.appointment_id ?? null,
+              tracking_payment_id: source.tracking_payment_id ?? null,
+              paid_by: source.paid_by ?? null, deposit_category: source.deposit_category ?? null,
+              deposit_has_been_used: source.deposit_has_been_used ?? null,
+              price: decimal(source.price), price_jewelry: decimal(source.priceJewelry),
+              price_saline: decimal(source.priceSaline), tax_total: decimal(source.taxTotal),
+              tax_jewelry: decimal(source.taxJewelry), tax_saline: decimal(source.taxSaline),
+              tip: decimal(source.tip), paid_money: decimal(source.paid_money), deposit: decimal(source.deposit),
+              cash: decimal(source.cash), card: decimal(source.card),
+              transactions: (source.transactions ?? []).map((transaction) => ({
+                cash: decimal(transaction.cash), card: decimal(transaction.card), voided: transaction.voided ?? null,
+              })),
+            }))
             : [];
         });
       },
@@ -158,12 +178,22 @@ for (const name of Object.keys(requests)) {
     if (name === "tattoo") {
       assert.match(v2.receiptHtml[0], /GENERATOR V2 - IMPORTED SIGN-INS/);
       assert.match(v2.receiptFiles[0], /^tattoo_receipt_v2_/);
+      const entries = (html) => html.match(/<div class="receipt-grid entry">[\s\S]*?<\/div>/g);
+      assert.deepEqual(entries(v2.receiptHtml[0]), entries(legacy.receiptHtml[0]));
     }
   });
 }
 
 test("V2 payroll reports fail rather than treating database errors as zero sales", async () => {
   const v2 = harness({ v2: true, failSales: true });
+  for (const name of Object.keys(requests)) {
+    assert.equal((await run(v2.controllers[name], requests[name])).statusCode, 500, name);
+  }
+  assert.equal(v2.savedReceipts.length, 0);
+});
+
+test("payroll fails when imported columns need enrichment", async () => {
+  const v2 = harness({ v2: true, oldMapping: true });
   for (const name of Object.keys(requests)) {
     assert.equal((await run(v2.controllers[name], requests[name])).statusCode, 500, name);
   }

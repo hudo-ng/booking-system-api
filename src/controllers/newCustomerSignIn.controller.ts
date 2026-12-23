@@ -1,6 +1,7 @@
 import { Prisma, PrismaClient } from "@prisma/client";
 import axios from "axios";
 import { Request, Response } from "express";
+import { amount } from "../utils/signInAmount";
 
 const prisma = new PrismaClient();
 const FETCHING_URL = "https://hyperinkersform.com/api/fetching";
@@ -40,20 +41,6 @@ function locationName(value: unknown): string | null {
   return text(isJsonObject(value) ? value.name : value);
 }
 
-function amount(value: unknown): { value: string | null; invalid: boolean } {
-  if (value === null || value === undefined || value === "") {
-    return { value: null, invalid: false };
-  }
-  if (typeof value !== "string" && typeof value !== "number") {
-    return { value: null, invalid: true };
-  }
-  const parsed = String(value).trim();
-  if (!/^-?\d{1,16}(?:\.\d{1,4})?$/.test(parsed)) {
-    return { value: null, invalid: true };
-  }
-  return { value: parsed, invalid: false };
-}
-
 function additionalFields(
   item: Prisma.InputJsonObject,
   toAmount: (value: unknown) => string | null,
@@ -67,6 +54,9 @@ function additionalFields(
     address_two: text(item.addressTwo),
     city: locationName(item.city),
     state: locationName(item.state),
+    source_city: json(item.city),
+    source_state: json(item.state),
+    shared: json(item.shared),
     postal_code: text(item.postalCode),
     license_number: text(item.licenseNumber),
     photo_id: text(item.photo_id),
@@ -108,10 +98,11 @@ function additionalFields(
     tracking_cart: json(item.tracking_cart),
     price_jewelry: toAmount(item.priceJewelry),
     price_saline: toAmount(item.priceSaline),
-    price_service: toAmount(item.priceService),
+    price_service: typeof item.priceService === "string" || typeof item.priceService === "number"
+      ? String(item.priceService) : null,
     expected_final_payment: toAmount(item.expected_final_payment),
-    tax_jewelry: toAmount(item.taxJewelry),
-    tax_saline: toAmount(item.taxSaline),
+    tax_jewelry: toAmount(item.taxJewelry ?? item.tax_jewelry),
+    tax_saline: toAmount(item.taxSaline ?? item.tax_saline),
   };
 }
 
@@ -200,7 +191,7 @@ export async function importMonthlyCustomerSignIns(req: Request, res: Response) 
             card: toAmount(item.card),
             tip: toAmount(item.tip),
             tip_cash: toAmount(item.tip_cash),
-            tax_total: toAmount(item.taxTotal),
+            tax_total: toAmount(item.taxTotal ?? item.tax_total),
             ...additionalFields(item, toAmount),
             original_response: item,
             mapping_version: 2,
@@ -276,6 +267,7 @@ export async function importMonthlyCustomerSignIns(req: Request, res: Response) 
                   cash_id: text(item.cash_id),
                   card_id: text(item.card_id),
                   terminal: text(item.terminal),
+                  voided: boolean(item.voided),
                   source_created_at: json(item.created_at),
                   original_transaction: value === null ? Prisma.JsonNull : value,
                 });

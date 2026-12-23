@@ -1,6 +1,7 @@
 import { Prisma, PrismaClient } from "@prisma/client";
 import axios from "axios";
 import { Request, Response } from "express";
+import { amount } from "../utils/signInAmount";
 
 const prisma = new PrismaClient();
 const FETCHING_URL = "https://hyperinkersform.com/api/fetching";
@@ -13,11 +14,11 @@ function isJsonValue(value: unknown): value is Prisma.InputJsonValue | null {
   return typeof value === "object" && Object.values(value).every(isJsonValue);
 }
 
-function isJsonObject(value: unknown): value is Prisma.InputJsonObject {
+export function isJsonObject(value: unknown): value is Prisma.InputJsonObject {
   return value !== null && typeof value === "object" && !Array.isArray(value) && isJsonValue(value);
 }
 
-function text(value: unknown): string | null {
+export function text(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value : null;
 }
 
@@ -25,7 +26,7 @@ function boolean(value: unknown): boolean | null {
   return typeof value === "boolean" ? value : null;
 }
 
-function json(value: unknown): Prisma.InputJsonValue | undefined {
+export function json(value: unknown): Prisma.InputJsonValue | undefined {
   return value !== null && value !== undefined && isJsonValue(value) ? value : undefined;
 }
 
@@ -33,16 +34,9 @@ function locationName(value: unknown): string | null {
   return text(isJsonObject(value) ? value.name : value);
 }
 
-function amount(value: unknown): { value: string | null; invalid: boolean } {
-  if (value === null || value === undefined || value === "") return { value: null, invalid: false };
-  if (typeof value !== "string" && typeof value !== "number") return { value: null, invalid: true };
-  const parsed = String(value).trim();
-  return /^-?\d{1,16}(?:\.\d{1,4})?$/.test(parsed)
-    ? { value: parsed, invalid: false }
-    : { value: null, invalid: true };
-}
+type AmountMapper = (value: unknown, field: string) => string | null;
 
-function additionalFields(item: Prisma.InputJsonObject, toAmount: (value: unknown) => string | null) {
+function additionalFields(item: Prisma.InputJsonObject, toAmount: AmountMapper) {
   return {
     dob: text(item.dob),
     date_of_birth: text(item.dateOfBirth),
@@ -52,6 +46,9 @@ function additionalFields(item: Prisma.InputJsonObject, toAmount: (value: unknow
     address_two: text(item.addressTwo),
     city: locationName(item.city),
     state: locationName(item.state),
+    source_city: json(item.city),
+    source_state: json(item.state),
+    shared: json(item.shared),
     postal_code: text(item.postalCode),
     license_number: text(item.licenseNumber),
     photo_id: text(item.photo_id),
@@ -91,32 +88,96 @@ function additionalFields(item: Prisma.InputJsonObject, toAmount: (value: unknow
     completed_photo_urls: json(item.completed_photo_urls),
     new_location_of_piercing: json(item.new_location_of_piercing),
     tracking_cart: json(item.tracking_cart),
-    price_jewelry: toAmount(item.priceJewelry),
-    price_saline: toAmount(item.priceSaline),
-    price_service: toAmount(item.priceService),
-    expected_final_payment: toAmount(item.expected_final_payment),
-    tax_jewelry: toAmount(item.taxJewelry),
-    tax_saline: toAmount(item.taxSaline),
+    price_jewelry: toAmount(item.priceJewelry, "priceJewelry"),
+    price_saline: toAmount(item.priceSaline, "priceSaline"),
+    price_service: typeof item.priceService === "string" || typeof item.priceService === "number"
+      ? String(item.priceService) : null,
+    expected_final_payment: toAmount(item.expected_final_payment, "expected_final_payment"),
+    tax_jewelry: toAmount(item.taxJewelry ?? item.tax_jewelry, item.taxJewelry == null ? "tax_jewelry" : "taxJewelry"),
+    tax_saline: toAmount(item.taxSaline ?? item.tax_saline, item.taxSaline == null ? "tax_saline" : "taxSaline"),
   };
 }
 
-function databaseErrorCode(error: unknown): string | null {
+export function mapCustomerSignIn(
+  item: Prisma.InputJsonObject,
+  todayKey: string,
+  serviceDate: Date,
+  toAmount: AmountMapper,
+): Prisma.NewCustomerSignInCreateManyInput {
+  if (typeof item.id !== "string" || !item.id.trim()) {
+    throw new Error("Source record has no document ID");
+  }
+  return {
+    today_key: todayKey,
+    document_id: item.id,
+    service_date: serviceDate,
+    service: text(item.service),
+    status: text(item.status),
+    artist: text(item.artist),
+    first_name: text(item.firstName),
+    last_name: text(item.lastName),
+    name: text(item.name),
+    phone: text(item.phoneNumber) ?? text(item.phone),
+    email: text(item.email),
+    appointment_id: text(item.appointment_id),
+    color: text(item.color),
+    price: toAmount(item.price, "price"),
+    paid_money: toAmount(item.paid_money, "paid_money"),
+    deposit: toAmount(item.deposit, "deposit"),
+    cash: toAmount(item.cash, "cash"),
+    card: toAmount(item.card, "card"),
+    tip: toAmount(item.tip, "tip"),
+    tip_cash: toAmount(item.tip_cash, "tip_cash"),
+    tax_total: toAmount(item.taxTotal ?? item.tax_total, item.taxTotal == null ? "tax_total" : "taxTotal"),
+    ...additionalFields(item, toAmount),
+    original_response: item,
+    mapping_version: 2,
+  };
+}
+
+export function mapSignInTransaction(
+  value: Prisma.InputJsonValue | null,
+  parentId: string,
+  sourceIndex: number,
+  toAmount: (value: unknown) => string | null,
+): Prisma.NewCustomerSignInTransactionCreateManyInput {
+  const item = isJsonObject(value) ? value : {};
+  return {
+    customer_sign_in_id: parentId,
+    source_index: sourceIndex,
+    source_id: text(item.id),
+    cash: toAmount(item.cash),
+    card: toAmount(item.card),
+    tip: toAmount(item.tip),
+    tip_cash: toAmount(item.tip_cash),
+    total: toAmount(item.total),
+    paid_by: text(item.paid_by),
+    tracking_payment_id: text(item.tracking_payment_id),
+    cash_id: text(item.cash_id),
+    card_id: text(item.card_id),
+    terminal: text(item.terminal),
+    voided: boolean(item.voided),
+    source_created_at: json(item.created_at),
+    original_transaction: value === null ? Prisma.JsonNull : value,
+  };
+}
+
+export function databaseErrorCode(error: unknown): string | null {
   if (error === null || typeof error !== "object" || !("code" in error)) return null;
   const code = error.code;
   return typeof code === "string" && /^P\d{4}$/.test(code) ? code : null;
 }
 
-function databaseSqlState(error: unknown): string | null {
+export function databaseSqlState(error: unknown): string | null {
   if (error === null || typeof error !== "object" || !("meta" in error)) return null;
   const meta = error.meta;
   if (meta === null || typeof meta !== "object" || !("code" in meta)) return null;
   return typeof meta.code === "string" && /^[A-Z0-9]{5}$/.test(meta.code) ? meta.code : null;
 }
 
-export async function importCustomerSignInsForDate(req: Request, res: Response) {
-  const date = req.body?.date;
+export async function importSignInsForDate(date: unknown) {
   if (typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-    return res.status(400).json({ success: false, message: "Provide date as YYYY-MM-DD." });
+    return { statusCode: 400, body: { success: false as const, message: "Provide date as YYYY-MM-DD." } };
   }
   const serviceDate = new Date(`${date}T00:00:00.000Z`);
   if (
@@ -124,7 +185,7 @@ export async function importCustomerSignInsForDate(req: Request, res: Response) 
     serviceDate.toISOString().slice(0, 10) !== date ||
     serviceDate.getUTCFullYear() < 1900
   ) {
-    return res.status(400).json({ success: false, message: "Provide a valid date from 1900 onward." });
+    return { statusCode: 400, body: { success: false as const, message: "Provide a valid date from 1900 onward." } };
   }
   const todayKey = `${date.slice(5, 7)}${date.slice(8, 10)}${date.slice(0, 4)}`;
   let stage: "fetch" | "validate" | "start_transaction" | "insert_signins" |
@@ -140,44 +201,37 @@ export async function importCustomerSignInsForDate(req: Request, res: Response) 
     }
 
     const seen = new Set<string>();
-    let invalidAmounts = 0;
-    const toAmount = (value: unknown) => {
-      const result = amount(value);
-      if (result.invalid) invalidAmounts++;
-      return result.value;
-    };
+    const invalidAmountDetails: Array<{
+      document_id: string;
+      field: string;
+      value_type: string;
+      value?: string | number;
+      value_truncated?: boolean;
+    }> = [];
     const records: Prisma.NewCustomerSignInCreateManyInput[] = payload.data.map((item: unknown) => {
       if (!isJsonObject(item) || typeof item.id !== "string" || !item.id.trim()) {
         throw new Error("Source record has no document ID");
       }
       if (seen.has(item.id)) throw new Error("Duplicate source document ID");
       seen.add(item.id);
-      return {
-        today_key: todayKey,
-        document_id: item.id,
-        service_date: serviceDate,
-        service: text(item.service),
-        status: text(item.status),
-        artist: text(item.artist),
-        first_name: text(item.firstName),
-        last_name: text(item.lastName),
-        name: text(item.name),
-        phone: text(item.phoneNumber) ?? text(item.phone),
-        email: text(item.email),
-        appointment_id: text(item.appointment_id),
-        color: text(item.color),
-        price: toAmount(item.price),
-        paid_money: toAmount(item.paid_money),
-        deposit: toAmount(item.deposit),
-        cash: toAmount(item.cash),
-        card: toAmount(item.card),
-        tip: toAmount(item.tip),
-        tip_cash: toAmount(item.tip_cash),
-        tax_total: toAmount(item.taxTotal),
-        ...additionalFields(item, toAmount),
-        original_response: item,
-        mapping_version: 2,
-      };
+      const documentId = item.id;
+      return mapCustomerSignIn(item, todayKey, serviceDate, (value, field) => {
+        const result = amount(value);
+        if (result.invalid) {
+          const detail: typeof invalidAmountDetails[number] = {
+            document_id: documentId,
+            field,
+            value_type: Array.isArray(value) ? "array" : typeof value,
+          };
+          if (typeof value === "number") detail.value = value;
+          if (typeof value === "string") {
+            detail.value = value.slice(0, 200);
+            if (value.length > 200) detail.value_truncated = true;
+          }
+          invalidAmountDetails.push(detail);
+        }
+        return result.value;
+      });
     });
 
     stage = "start_transaction";
@@ -237,24 +291,7 @@ export async function importCustomerSignInsForDate(req: Request, res: Response) 
           continue;
         }
         original.transactions.forEach((value, sourceIndex) => {
-          const item = isJsonObject(value) ? value : {};
-          transactions.push({
-            customer_sign_in_id: parent.id,
-            source_index: sourceIndex,
-            source_id: text(item.id),
-            cash: transactionAmount(item.cash),
-            card: transactionAmount(item.card),
-            tip: transactionAmount(item.tip),
-            tip_cash: transactionAmount(item.tip_cash),
-            total: transactionAmount(item.total),
-            paid_by: text(item.paid_by),
-            tracking_payment_id: text(item.tracking_payment_id),
-            cash_id: text(item.cash_id),
-            card_id: text(item.card_id),
-            terminal: text(item.terminal),
-            source_created_at: json(item.created_at),
-            original_transaction: value === null ? Prisma.JsonNull : value,
-          });
+          transactions.push(mapSignInTransaction(value, parent.id, sourceIndex, transactionAmount));
         });
       }
 
@@ -274,20 +311,21 @@ export async function importCustomerSignInsForDate(req: Request, res: Response) 
         invalidTransactionAmounts, nonArrayTransactions };
     }, { maxWait: 10000, timeout: 60000 });
 
-    return res.json({
-      success: true,
+    return { statusCode: 200, body: {
+      success: true as const,
       date,
       today_key: todayKey,
       fetched: records.length,
       inserted: result.inserted,
       skipped: records.length - result.inserted,
-      invalid_amounts: invalidAmounts,
+      invalid_amounts: invalidAmountDetails.length,
+      invalid_amount_details: invalidAmountDetails,
       invalid_existing_amounts: result.invalidExistingAmounts,
       invalid_transaction_amounts: result.invalidTransactionAmounts,
       non_array_transactions: result.nonArrayTransactions,
       transactions_inserted: result.transactionsInserted,
       existing_rows_enriched: result.existingRowsEnriched,
-    });
+    } };
   } catch (error) {
     const isDatabaseFailure = stage !== "fetch" && stage !== "validate";
     const code = isDatabaseFailure ? databaseErrorCode(error) : null;
@@ -297,14 +335,19 @@ export async function importCustomerSignInsForDate(req: Request, res: Response) 
       stage === "validate" ? (error instanceof Error && validationMessages.includes(error.message) ? error.message : "Invalid source response") :
       "Database write failed";
     console.error(`Customer sign-in date import failed for ${todayKey} (${stage}; batch: ${batchNumber ?? "none"}; code: ${code ?? "unavailable"}; SQLSTATE: ${sqlstate ?? "unavailable"}): ${message}`);
-    return res.status(isDatabaseFailure ? 500 : 502).json({
-      success: false,
+    return { statusCode: isDatabaseFailure ? 500 : 502, body: {
+      success: false as const,
       message,
       failed_day: todayKey,
       stage,
       batch_number: batchNumber,
       database_error_code: code,
       database_sqlstate: sqlstate,
-    });
+    } };
   }
+}
+
+export async function importCustomerSignInsForDate(req: Request, res: Response) {
+  const result = await importSignInsForDate(req.body?.date);
+  return res.status(result.statusCode).json(result.body);
 }

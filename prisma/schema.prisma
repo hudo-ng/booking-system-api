@@ -452,6 +452,9 @@ model NewCustomerSignIn {
   address_two        String?
   city               String?
   state              String?
+  source_city        Json?
+  source_state       Json?
+  shared             Json?
   postal_code        String?
   license_number     String?
   photo_id           String?
@@ -494,7 +497,7 @@ model NewCustomerSignIn {
   price              Decimal? @db.Decimal(20, 4)
   price_jewelry      Decimal? @db.Decimal(20, 4)
   price_saline       Decimal? @db.Decimal(20, 4)
-  price_service      Decimal? @db.Decimal(20, 4)
+  price_service      String?
   expected_final_payment Decimal? @db.Decimal(20, 4)
   paid_money         Decimal? @db.Decimal(20, 4)
   deposit            Decimal? @db.Decimal(20, 4)
@@ -530,6 +533,7 @@ model NewCustomerSignInTransaction {
   cash_id             String?
   card_id             String?
   terminal            String?
+  voided              Boolean?
   source_created_at   Json?
   original_transaction Json
   customer_sign_in    NewCustomerSignIn @relation(fields: [customer_sign_in_id], references: [id], onDelete: Cascade)

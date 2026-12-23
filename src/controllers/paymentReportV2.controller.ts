@@ -26,6 +26,68 @@ interface PaymentReportRow {
   original_response: unknown;
 }
 
+const COLUMN_SELECT = {
+  id: true, document_id: true, service_date: true, today_key: true,
+  color: true, status: true, artist: true, first_name: true, last_name: true,
+  phone_number: true, phone: true, signed_date: true, appointment_id: true,
+  paid_by: true, deposit_category: true, deposit_has_been_used: true,
+  price: true, price_jewelry: true, price_saline: true, price_service: true,
+  tax_total: true, tax_jewelry: true, tax_saline: true, tip: true, paid_money: true,
+  deposit: true, cash: true, card: true,
+  transactions: {
+    orderBy: { source_index: "asc" },
+    select: { source_id: true, source_created_at: true, total: true, cash: true, card: true },
+  },
+} satisfies Prisma.NewCustomerSignInSelect;
+
+type ColumnReportRow = Prisma.NewCustomerSignInGetPayload<{ select: typeof COLUMN_SELECT }>;
+
+function projectColumns(row: ColumnReportRow): Record<string, unknown> {
+  const result: Record<string, unknown> = { id: row.document_id, created_at: row.today_key };
+  const add = (name: string, value: unknown) => {
+    if (value !== null && value !== undefined) result[name] = value;
+  };
+  const addAmount = (name: string, value: Prisma.Decimal | null) => {
+    if (value !== null) result[name] = value.toNumber();
+  };
+  add("color", row.color);
+  add("status", row.status);
+  add("artist", row.artist);
+  add("firstName", row.first_name);
+  add("lastName", row.last_name);
+  add("phoneNumber", row.phone_number);
+  add("phone", row.phone);
+  add("signedDate", row.signed_date);
+  add("appointment_id", row.appointment_id);
+  add("paid_by", row.paid_by);
+  add("deposit_category", row.deposit_category);
+  add("deposit_has_been_used", row.deposit_has_been_used);
+  add("priceService", row.price_service);
+  addAmount("price", row.price);
+  addAmount("priceJewelry", row.price_jewelry);
+  addAmount("priceSaline", row.price_saline);
+  addAmount("taxTotal", row.tax_total);
+  addAmount("taxJewelry", row.tax_jewelry);
+  addAmount("taxSaline", row.tax_saline);
+  addAmount("tip", row.tip);
+  addAmount("paid_money", row.paid_money);
+  addAmount("deposit", row.deposit);
+  addAmount("cash", row.cash);
+  addAmount("card", row.card);
+  if (row.transactions.length) {
+    result.transactions = row.transactions.map((transaction) => {
+      const item: Record<string, unknown> = {};
+      if (transaction.source_id !== null) item.id = transaction.source_id;
+      if (transaction.source_created_at !== null) item.created_at = transaction.source_created_at;
+      if (transaction.total !== null) item.total = transaction.total.toNumber();
+      if (transaction.cash !== null) item.cash = transaction.cash.toNumber();
+      if (transaction.card !== null) item.card = transaction.card.toNumber();
+      return item;
+    });
+  }
+  return result;
+}
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -59,12 +121,13 @@ export async function getLatestPaymentReportDate(_req: Request, res: Response) {
 }
 
 export async function getPaymentReportV2(req: Request, res: Response) {
-  const { startDate, endDate, artist } = req.body ?? {};
+  const { startDate, endDate, artist, data_source = "snapshot" } = req.body ?? {};
   const start = dateOnly(startDate);
   const end = dateOnly(endDate);
-  if (!start || !end || start > end || typeof artist !== "string") {
+  if (!start || !end || start > end || typeof artist !== "string" ||
+      (data_source !== "snapshot" && data_source !== "columns")) {
     return res.status(400).json({
-      message: "Provide valid startDate, endDate, and artist.",
+      message: "Provide valid startDate, endDate, artist, and data_source.",
     });
   }
 
@@ -119,7 +182,21 @@ export async function getPaymentReportV2(req: Request, res: Response) {
         ? Prisma.sql`AND (s."service_date", s."document_id", s."id") >
             (${cursor.service_date}::date, ${cursor.document_id}, ${cursor.id})`
         : Prisma.empty;
-      const rows = await prisma.$queryRaw<PaymentReportRow[]>(Prisma.sql`
+      const rows = data_source === "columns"
+        ? await prisma.newCustomerSignIn.findMany({
+            where: {
+              service_date: { gte: start, lte: end },
+              ...(cursor ? { OR: [
+                { service_date: { gt: cursor.service_date } },
+                { service_date: cursor.service_date, document_id: { gt: cursor.document_id } },
+                { service_date: cursor.service_date, document_id: cursor.document_id, id: { gt: cursor.id } },
+              ] } : {}),
+            },
+            orderBy: [{ service_date: "asc" }, { document_id: "asc" }, { id: "asc" }],
+            take: PAGE_SIZE,
+            select: COLUMN_SELECT,
+          })
+        : await prisma.$queryRaw<PaymentReportRow[]>(Prisma.sql`
         WITH page AS MATERIALIZED (
           SELECT s."id", s."document_id", s."service_date", s."today_key", s."original_response"
           FROM "NewCustomerSignIn" AS s
@@ -140,7 +217,7 @@ export async function getPaymentReportV2(req: Request, res: Response) {
       `);
 
       for (const row of rows) {
-        const item = projectRow(row);
+        const item = "original_response" in row ? projectRow(row) : projectColumns(row);
         const status = typeof item.status === "string" ? item.status.toLowerCase() : "";
         if (
           (status === "paid" || status === "done") &&
@@ -161,6 +238,7 @@ export async function getPaymentReportV2(req: Request, res: Response) {
 
     return res.json({
       data: filteredData,
+      data_source,
       bookedAppointments,
       count: {
         totalCountTattooForm: tattooData.length,
