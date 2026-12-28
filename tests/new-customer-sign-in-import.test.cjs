@@ -38,6 +38,12 @@ function createController() {
   let failTransactions = false;
   const tx = {
     newCustomerSignIn: {
+      create: async ({ data }) => {
+        const key = `${data.today_key}:${data.document_id}`;
+        if (rows.has(key)) throw Object.assign(new Error("Duplicate sign-in"), { code: "P2002" });
+        rows.set(key, { ...data, id: key });
+        return { id: key };
+      },
       createMany: async ({ data, skipDuplicates }) => {
         assert.equal(skipDuplicates, true);
         signInBatches.push(data.length);
@@ -525,7 +531,7 @@ test("single-date import limits long invalid values in diagnostic output", async
   assert.equal(response.body.invalid_amount_details[0].value_truncated, true);
 });
 
-test("refresh updates only existing sign-ins and synchronizes their transactions", async () => {
+test("refresh updates existing sign-ins and inserts missing sign-ins and transactions", async () => {
   const context = createController();
   const original = {
     id: "existing", city: { name: "Old" }, tracking_cart: ["old"],
@@ -539,13 +545,16 @@ test("refresh updates only existing sign-ins and synchronizes their transactions
     shared: { flag: true }, newField: "preserved",
     transactions: [{ id: "payment", total: 7, voided: true }, { id: "new-payment", total: 8 }],
   };
-  context.setFetch(async () => ({ success: true, data: [refreshed, { id: "not-imported" }] }));
+  context.setFetch(async () => ({ success: true, data: [
+    refreshed, { id: "not-imported", priceJewelry: 40.64660000000001, transactions: [{ id: "new", cash: 3 }] },
+  ] }));
   const result = await run(context.refreshController, { date: "2026-03-13" });
   assert.equal(result.statusCode, 200);
   assert.equal(result.body.updated, 1);
-  assert.equal(result.body.not_imported, 1);
+  assert.equal(result.body.inserted, 1);
+  assert.equal(result.body.not_imported, 0);
   assert.equal(result.body.missing_from_source, 1);
-  assert.equal(result.body.transactions_upserted, 2);
+  assert.equal(result.body.transactions_upserted, 3);
   assert.equal(result.body.invalid_amounts, 0);
   assert.equal(result.body.unmapped_source_fields.newField, 1);
   assert.deepEqual(Object.keys(result.body.unmapped_source_fields), ["newField"]);
@@ -557,13 +566,16 @@ test("refresh updates only existing sign-ins and synchronizes their transactions
   assert.deepEqual(saved.shared, refreshed.shared);
   assert.deepEqual(saved.original_response, refreshed);
   assert.equal(typeof saved.tracking_cart, "symbol");
-  assert.equal(context.rows.has("03132026:not-imported"), false);
+  assert.equal(context.rows.get("03132026:not-imported").price_jewelry, "40.6466");
+  assert.equal(context.transactions.get("03132026:not-imported:0").cash, "3");
   assert.equal(context.transactions.get("03132026:existing:0").total, "7");
   assert.equal(context.transactions.get("03132026:existing:0").voided, true);
   assert.equal(context.transactions.get("03132026:existing:1").total, "8");
   const retry = await run(context.refreshController, { date: "2026-03-13" });
-  assert.equal(retry.body.updated, 1);
-  assert.equal(context.transactions.size, 2);
+  assert.equal(retry.body.updated, 2);
+  assert.equal(retry.body.inserted, 0);
+  assert.equal(context.rows.size, 3);
+  assert.equal(context.transactions.size, 3);
 });
 
 test("refresh rejects removed transactions and rolls back earlier updates", async () => {
@@ -575,10 +587,13 @@ test("refresh rejects removed transactions and rolls back earlier updates", asyn
   context.setFetch(async () => ({ success: true, data: original }));
   await run(context.dailyController, { date: "2026-03-13" });
   context.setFetch(async () => ({ success: true, data: [
+    { id: "new", transactions: [{ id: "new-payment", total: 4 }] },
     { id: "first", firstName: "Changed" }, { id: "second", transactions: [] },
   ] }));
   const result = await run(context.refreshController, { date: "2026-03-13" });
   assert.equal(result.statusCode, 409);
+  assert.equal(context.rows.has("03132026:new"), false);
+  assert.equal(context.transactions.has("03132026:new:0"), false);
   assert.equal(context.rows.get("03132026:first").first_name, "Original");
   assert.equal(context.transactions.get("03132026:second:0").total, "5");
   context.setFetch(async () => ({ success: true, data: [
@@ -586,6 +601,27 @@ test("refresh rejects removed transactions and rolls back earlier updates", asyn
   ] }));
   assert.equal((await run(context.refreshController, { date: "2026-03-13" })).statusCode, 409);
   assert.equal(context.transactions.get("03132026:second:0").source_id, "payment");
+});
+
+test("monthly refresh fills entirely missing days without duplicating retries", async () => {
+  const context = createController();
+  context.setFetch(async (date) => ({
+    success: true,
+    data: date === "03132026"
+      ? [{ id: "missing", paid_money: 5, transactions: [{ id: "payment", total: 5 }] }]
+      : [],
+  }));
+  const first = await run(context.refreshMonthlyController, { year: 2026, month: 3 });
+  assert.equal(first.statusCode, 200);
+  assert.equal(first.body.days[12].inserted, 1);
+  assert.equal(first.body.days[12].updated, 0);
+  assert.equal(context.rows.get("03132026:missing").paid_money, "5");
+  assert.equal(context.transactions.get("03132026:missing:0").total, "5");
+  const retry = await run(context.refreshMonthlyController, { year: 2026, month: 3 });
+  assert.equal(retry.body.days[12].inserted, 0);
+  assert.equal(retry.body.days[12].updated, 1);
+  assert.equal(context.rows.size, 1);
+  assert.equal(context.transactions.size, 1);
 });
 
 test("refresh rejects invalid source data and rolls back transaction failures", async () => {

@@ -14,6 +14,8 @@ interface Occurrence {
   end: Date;
 }
 
+export class RecurrenceTimeError extends Error {}
+
 export function generateOccurrences(
   series: {
     startDate: Date;
@@ -36,12 +38,34 @@ export function generateOccurrences(
     byWeekday,
   } = series;
 
-  const baseStart = dayjs(startTimeISO).tz(tz, true);
-  const baseEnd = dayjs(endTimeISO).tz(tz, true);
+  const baseStart = dayjs(startTimeISO).tz(tz);
+  const baseEnd = dayjs(endTimeISO).tz(tz);
+  const baseStartDay = dayjs.utc(baseStart.format("YYYY-MM-DD"));
+  const endDayOffset = dayjs.utc(baseEnd.format("YYYY-MM-DD")).diff(baseStartDay, "day");
 
-  const seriesStartDay = dayjs.tz(startDate, tz).startOf("day");
-  const seriesEndDay = endDate ? dayjs.tz(endDate, tz).endOf("day") : null;
+  const seriesStartDay = dayjs.utc(dayjs(startDate).tz(tz).format("YYYY-MM-DD"));
+  const seriesEndDay = endDate
+    ? dayjs.utc(dayjs(endDate).tz(tz).format("YYYY-MM-DD")).endOf("day")
+    : null;
   const now = dayjs().tz(tz);
+
+  const occurrenceOn = (day: dayjs.Dayjs): Occurrence => {
+    const startWall = `${day.format("YYYY-MM-DD")} ${baseStart.format("HH:mm:ss")}`;
+    const endWall = `${day.add(endDayOffset, "day").format("YYYY-MM-DD")} ${baseEnd.format("HH:mm:ss")}`;
+    const isOriginalDay = day.isSame(baseStartDay, "day");
+    const start = isOriginalDay ? baseStart : dayjs.tz(startWall, tz);
+    const end = isOriginalDay ? baseEnd : dayjs.tz(endWall, tz);
+    if (
+      start.format("YYYY-MM-DD HH:mm:ss") !== startWall ||
+      end.format("YYYY-MM-DD HH:mm:ss") !== endWall
+    ) {
+      throw new RecurrenceTimeError(`A recurring appointment falls in a daylight saving time gap in San Antonio (${startWall} or ${endWall}). Choose another time.`);
+    }
+    if (!end.isAfter(start)) {
+      throw new RecurrenceTimeError(`A recurring appointment ends before it starts in San Antonio (${startWall} to ${endWall}). Choose another time.`);
+    }
+    return { start: start.toDate(), end: end.toDate() };
+  };
 
   const out: Occurrence[] = [];
   let current = seriesStartDay.clone();
@@ -51,28 +75,16 @@ export function generateOccurrences(
     if (count && created >= count) break;
     if (seriesEndDay && current.isAfter(seriesEndDay)) break;
 
-    if (
-      frequency === "weekly" &&
-      Array.isArray(byWeekday) &&
-      byWeekday.length
-    ) {
-      for (const wd of byWeekday) {
+    if (frequency === "weekly") {
+      const weekdays = byWeekday?.length ? byWeekday : [seriesStartDay.day()];
+      for (const wd of weekdays) {
         const next = current.startOf("week").add(wd, "day");
-        const startDT = next
-          .hour(baseStart.hour())
-          .minute(baseStart.minute())
-          .second(0);
-        const endDT = next
-          .hour(baseEnd.hour())
-          .minute(baseEnd.minute())
-          .second(0);
+        if (next.isBefore(seriesStartDay)) continue;
+        if (seriesEndDay && next.isAfter(seriesEndDay)) continue;
+        const occurrence = occurrenceOn(next);
+        if (dayjs(occurrence.end).isBefore(now)) continue;
 
-        if (startDT.isBefore(seriesStartDay)) continue;
-        if (seriesEndDay && startDT.isAfter(seriesEndDay)) continue;
-
-        if (endDT.isBefore(now)) continue;
-
-        out.push({ start: startDT.toDate(), end: endDT.toDate() });
+        out.push(occurrence);
         created++;
         if (count && created >= count) break;
       }
@@ -81,20 +93,9 @@ export function generateOccurrences(
     }
 
     if (frequency === "daily") {
-      const startDT = current
-        .hour(baseStart.hour())
-        .minute(baseStart.minute())
-        .second(0);
-      const endDT = current
-        .hour(baseEnd.hour())
-        .minute(baseEnd.minute())
-        .second(0);
-
-      if (
-        !(seriesEndDay && startDT.isAfter(seriesEndDay)) &&
-        !endDT.isBefore(now)
-      ) {
-        out.push({ start: startDT.toDate(), end: endDT.toDate() });
+      const occurrence = occurrenceOn(current);
+      if (!dayjs(occurrence.end).isBefore(now)) {
+        out.push(occurrence);
         created++;
       }
       current = current.add(interval, "day");
@@ -102,20 +103,9 @@ export function generateOccurrences(
     }
 
     if (frequency === "monthly") {
-      const startDT = current
-        .hour(baseStart.hour())
-        .minute(baseStart.minute())
-        .second(0);
-      const endDT = current
-        .hour(baseEnd.hour())
-        .minute(baseEnd.minute())
-        .second(0);
-
-      if (
-        !(seriesEndDay && startDT.isAfter(seriesEndDay)) &&
-        !endDT.isBefore(now)
-      ) {
-        out.push({ start: startDT.toDate(), end: endDT.toDate() });
+      const occurrence = occurrenceOn(current);
+      if (!dayjs(occurrence.end).isBefore(now)) {
+        out.push(occurrence);
         created++;
       }
       current = current.add(interval, "month");

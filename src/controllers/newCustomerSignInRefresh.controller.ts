@@ -30,6 +30,7 @@ type RefreshDay = {
   today_key: string;
   fetched: number;
   updated: number;
+  inserted: number;
   not_imported: number;
   missing_from_source: number;
   transactions_upserted: number;
@@ -52,7 +53,7 @@ async function refreshDay(date: string, serviceDate: Date): Promise<RefreshResul
   const todayKey = `${date.slice(5, 7)}${date.slice(8, 10)}${date.slice(0, 4)}`;
   let stage: "fetch" | "validate" | "save" = "fetch";
   let operation: "start_transaction" | "read_signins" | "compare_transactions" |
-    "update_signins" | "upsert_transactions" | "commit_transaction" | null = null;
+    "insert_signins" | "update_signins" | "upsert_transactions" | "commit_transaction" | null = null;
   try {
     const response = await axios.post<unknown>(FETCHING_URL, { endDate: todayKey }, { timeout: 20000 });
     stage = "validate";
@@ -88,6 +89,7 @@ async function refreshDay(date: string, serviceDate: Date): Promise<RefreshResul
       });
       const byDocument = new Map(parents.map((parent) => [parent.document_id, parent]));
       let updated = 0;
+      let inserted = 0;
       let transactionsUpdated = 0;
       let invalidAmounts = 0;
       const toAmount = (value: unknown) => {
@@ -97,10 +99,9 @@ async function refreshDay(date: string, serviceDate: Date): Promise<RefreshResul
       };
       for (const item of records) {
         const parent = typeof item.id === "string" ? byDocument.get(item.id) : undefined;
-        if (!parent) continue;
         const sourceTransactions = Array.isArray(item.transactions) ? item.transactions : [];
         operation = "compare_transactions";
-        if (parent.transactions.some((entry) => {
+        if (parent?.transactions.some((entry) => {
           if (entry.source_index >= sourceTransactions.length) return true;
           const current = sourceTransactions[entry.source_index];
           return entry.source_id !== null && (!isJsonObject(current) || current.id !== entry.source_id);
@@ -108,24 +109,34 @@ async function refreshDay(date: string, serviceDate: Date): Promise<RefreshResul
           throw new Error("Source transactions conflict with the stored record");
         }
         const mapped = mapCustomerSignIn(item, todayKey, serviceDate, toAmount);
-        const { today_key, document_id, service_date, ...data } = mapped;
-        operation = "update_signins";
-        await tx.newCustomerSignIn.update({
-          where: { id: parent.id },
-          data: {
-            ...data,
-            source_city: data.source_city ?? Prisma.DbNull,
-            source_state: data.source_state ?? Prisma.DbNull,
-            shared: data.shared ?? Prisma.DbNull,
-            source_updated_at: data.source_updated_at ?? Prisma.DbNull,
-            completed_photo_urls: data.completed_photo_urls ?? Prisma.DbNull,
-            new_location_of_piercing: data.new_location_of_piercing ?? Prisma.DbNull,
-            tracking_cart: data.tracking_cart ?? Prisma.DbNull,
-          },
-        });
+        let parentId: string;
+        if (parent) {
+          const { today_key, document_id, service_date, ...data } = mapped;
+          operation = "update_signins";
+          await tx.newCustomerSignIn.update({
+            where: { id: parent.id },
+            data: {
+              ...data,
+              source_city: data.source_city ?? Prisma.DbNull,
+              source_state: data.source_state ?? Prisma.DbNull,
+              shared: data.shared ?? Prisma.DbNull,
+              source_updated_at: data.source_updated_at ?? Prisma.DbNull,
+              completed_photo_urls: data.completed_photo_urls ?? Prisma.DbNull,
+              new_location_of_piercing: data.new_location_of_piercing ?? Prisma.DbNull,
+              tracking_cart: data.tracking_cart ?? Prisma.DbNull,
+            },
+          });
+          parentId = parent.id;
+          updated++;
+        } else {
+          operation = "insert_signins";
+          const created = await tx.newCustomerSignIn.create({ data: mapped, select: { id: true } });
+          parentId = created.id;
+          inserted++;
+        }
         for (let index = 0; index < sourceTransactions.length; index++) {
           const value = sourceTransactions[index];
-          const transaction = mapSignInTransaction(value, parent.id, index, toAmount);
+          const transaction = mapSignInTransaction(value, parentId, index, toAmount);
           const { customer_sign_in_id, source_index, ...transactionData } = transaction;
           const update = {
             ...transactionData,
@@ -139,10 +150,9 @@ async function refreshDay(date: string, serviceDate: Date): Promise<RefreshResul
           });
           transactionsUpdated++;
         }
-        updated++;
       }
       operation = "commit_transaction";
-      return { updated, transactionsUpdated, invalidAmounts, missingFromSource: parents.length - updated };
+      return { updated, inserted, transactionsUpdated, invalidAmounts, missingFromSource: parents.length - updated };
     }, { maxWait: 10000, timeout: 60000 });
 
     return { statusCode: 200, body: {
@@ -151,7 +161,8 @@ async function refreshDay(date: string, serviceDate: Date): Promise<RefreshResul
       today_key: todayKey,
       fetched: records.length,
       updated: result.updated,
-      not_imported: records.length - result.updated,
+      inserted: result.inserted,
+      not_imported: records.length - result.updated - result.inserted,
       missing_from_source: result.missingFromSource,
       transactions_upserted: result.transactionsUpdated,
       invalid_amounts: result.invalidAmounts,

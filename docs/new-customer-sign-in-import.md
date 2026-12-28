@@ -42,7 +42,7 @@ The separate `invalid_existing_amounts` and `invalid_transaction_amounts`
 counters are not included in this details list. Treat diagnostic values as
 sensitive and do not share them publicly.
 
-To refresh **existing** sign-ins from the current source, use the separate
+To refresh sign-ins from the current source and insert missing sign-ins, use the separate
 owner-only endpoint `POST /new-customer-sign-ins/refresh-date`:
 
 ```json
@@ -61,16 +61,17 @@ the completed dates are fetched again. The request takes at least 54–60 second
 and may exceed infrastructure timeouts; use the date endpoint in that case.
 For a full year, call this endpoint separately for each month.
 
-Both endpoints match `(today_key, document_id)` and refresh the
-mapped columns and `original_response` for matched rows only. It does not create
-or delete sign-ins; `not_imported` counts source documents without a row, and
-`missing_from_source` counts existing rows not returned by the source. Use the
-regular import endpoint separately to add missing sign-ins.
+Both endpoints match `(today_key, document_id)` and refresh the mapped columns
+and `original_response` for matched rows, and insert missing source sign-ins.
+Each day's response reports `updated` and `inserted`; `not_imported` remains
+for compatibility and is zero on success. `missing_from_source` counts
+existing rows not returned by the source. Neither endpoint deletes sign-ins.
 
-For matched rows it updates existing related transactions and adds new ones.
+For all source rows it updates existing related transactions and adds new ones.
 It never deletes transactions. If the source has fewer transaction positions or
 omits or changes a stored nonempty transaction ID, it returns 409 and rolls back
-the entire day. Other source and database failures also leave that day
+the entire day. An insert race with another import or refresh fails rather than creating a
+duplicate; retry the day after the other operation finishes. Other source and database failures also leave that day
 unchanged. Source fields that are missing are cleared in refreshed mapped
 columns; unsupported monetary values become null and are counted in
 `invalid_amounts` (the raw value remains in the snapshot). The response counts

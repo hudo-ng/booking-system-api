@@ -3,7 +3,7 @@ import { PrismaClient, AppointmentStatus } from "@prisma/client";
 import dayjs from "dayjs";
 import timezone from "dayjs/plugin/timezone";
 import utc from "dayjs/plugin/utc";
-import { generateOccurrences } from "../utils/generateOccurrences";
+import { generateOccurrences, RecurrenceTimeError } from "../utils/generateOccurrences";
 import { sendSMS } from "../utils/sms";
 // import { sendSMS } from "../utils/sms";
 
@@ -1468,24 +1468,27 @@ export const createRecurringAppointments = async (
       extra_deposit_category,
     } = req.body;
 
-    const series = await prisma.recurringSeries.create({
-      data: {
-        employeeId: employeeId ?? userId,
-        startDate: new Date(startDate),
-        endDate: endDate ? new Date(endDate) : null,
-        frequency,
-        interval,
-        count,
-        byWeekday,
-      },
-    });
-
+    const recurrence = {
+      startDate: new Date(startDate),
+      endDate: endDate ? new Date(endDate) : null,
+      frequency,
+      interval,
+      count,
+      byWeekday,
+    };
     const occurrences = generateOccurrences(
-      series,
+      recurrence,
       startTime,
       endTime,
       "America/Chicago",
     );
+
+    const series = await prisma.recurringSeries.create({
+      data: {
+        employeeId: employeeId ?? userId,
+        ...recurrence,
+      },
+    });
 
     const validOccurrences: { start: Date; end: Date }[] = [];
     for (const occ of occurrences) {
@@ -1549,6 +1552,9 @@ export const createRecurringAppointments = async (
     });
   } catch (error) {
     console.error("Failed to create recurring appointments:", error);
+    if (error instanceof RecurrenceTimeError) {
+      return res.status(400).json({ message: error.message });
+    }
     res
       .status(500)
       .json({ message: "Failed to create recurring appointments" });
