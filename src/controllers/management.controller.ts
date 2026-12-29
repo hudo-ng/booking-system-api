@@ -2432,10 +2432,10 @@ export const reverseExternalFormPayment = async (
       typeof documentId !== "string" ||
       !documentId ||
       (extra_data?.documentId && extra_data.documentId !== documentId) ||
-      typeof realtimeDbId !== "string" ||
-      !realtimeDbId ||
-      typeof collectionId !== "string" ||
-      !/^\d{8}$/.test(collectionId) ||
+      (realtimeDbId !== undefined &&
+        (typeof realtimeDbId !== "string" || !realtimeDbId)) ||
+      (collectionId !== undefined &&
+        (typeof collectionId !== "string" || !/^\d{8}$/.test(collectionId))) ||
       (segment !== "piercing" && segment !== "tattoo")
     ) {
       throw new Error("Missing or invalid Firebase payment identifiers.");
@@ -2450,6 +2450,8 @@ export const reverseExternalFormPayment = async (
       documentId,
       collectionId,
       id: realtimeDbId,
+      // Lets the webhook locate the record when collectionId/id are not supplied.
+      payment_created_at: originalPayment.createdAt,
     };
 
     console.log(

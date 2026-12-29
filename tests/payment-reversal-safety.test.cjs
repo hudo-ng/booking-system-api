@@ -95,6 +95,16 @@ test("card reversals confirm synchronization before reporting success", async ()
   }
 });
 
+test("requests carrying only documentId are verified using the payment time", async () => {
+  const state = setup();
+  state.payment.createdAt = new Date("2026-01-01T18:00:00.000Z");
+  state.request.body.extra_data = { documentId: "doc" };
+  const res = state.response();
+  await state.handlers.voidPaymentRequest(state.request, res);
+  assert.equal(res.body.success, true);
+  assert.equal(state.calls[0][1].payment_created_at, state.payment.createdAt);
+});
+
 test("unverified records never reach the terminal", async () => {
   const state = setup({ verified: false });
   const res = state.response();
