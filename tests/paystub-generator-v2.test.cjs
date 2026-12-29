@@ -20,10 +20,14 @@ const sales = {
   ],
 };
 
-function harness({ v2, failSales = false, failPromotion = false, oldMapping = false } = {}) {
+function harness({ v2, failSales = false, failPromotion = false, oldMapping = false,
+  failReceiptRender = false, browserLauncher } = {}) {
   const savedReceipts = [];
   const receiptHtml = [];
   const receiptFiles = [];
+  const receiptBuffers = [];
+  const renderOptions = [];
+  const browserCloses = [];
   const calls = [];
   const users = {
     owner: { id: "owner", isOwner: true },
@@ -93,14 +97,26 @@ function harness({ v2, failSales = false, failPromotion = false, oldMapping = fa
     "../services/paystub.service": {
       getReceptionWeekData: async () => ({ user: users.reception, totalHours: 8, totalWorkDays: 1 }),
     },
-    "../utils/imagekit": { imageKit: { upload: async ({ fileName }) => {
+    "../utils/imagekit": { imageKit: { upload: async ({ file, fileName }) => {
       receiptFiles.push(fileName);
+      receiptBuffers.push(file);
       return { url: "https://example.test/receipt.pdf" };
     } } },
-    puppeteer: { launch: async () => ({
-      newPage: async () => ({ setViewport: async () => {}, setContent: async (html) => { receiptHtml.push(html); }, evaluate: async () => 100, pdf: async () => Buffer.from("pdf") }),
-      close: async () => {},
-    }) },
+    puppeteer: { launch: browserLauncher || (async () => ({
+      newPage: async () => ({
+        setViewport: async () => {},
+        setContent: async (html, options) => {
+          receiptHtml.push(html);
+          renderOptions.push(options);
+          if (failReceiptRender || (v2 && options.waitUntil === "networkidle0")) {
+            throw new Error("Navigation timeout");
+          }
+        },
+        evaluate: async () => 100,
+        pdf: async () => Buffer.from("pdf"),
+      }),
+      close: async () => { browserCloses.push(true); },
+    })) },
     "../config": {},
     "../utils/sms": {},
     "../utils/time": {},
@@ -141,9 +157,90 @@ function harness({ v2, failSales = false, failPromotion = false, oldMapping = fa
     savedReceipts,
     receiptHtml,
     receiptFiles,
+    receiptBuffers,
+    renderOptions,
+    browserCloses,
     calls,
   };
 }
+
+test("tattoo V2 renders self-contained receipts without waiting for network idle", async () => {
+  const v2 = harness({ v2: true });
+  const result = await run(v2.controllers.tattoo, requests.tattoo);
+  assert.equal(result.statusCode, 200);
+  assert.deepEqual(v2.renderOptions, [{ waitUntil: "domcontentloaded" }]);
+  assert.equal(v2.savedReceipts.length, 1);
+  assert.equal(v2.browserCloses.length, 1);
+});
+
+test("tattoo V2 closes the browser and does not save when rendering fails", async () => {
+  const v2 = harness({ v2: true, failReceiptRender: true });
+  const result = await run(v2.controllers.tattoo, requests.tattoo);
+  assert.equal(result.statusCode, 500);
+  assert.equal(v2.browserCloses.length, 1);
+  assert.equal(v2.savedReceipts.length, 0);
+  assert.equal(v2.receiptFiles.length, 0);
+});
+
+test("tattoo V2 creates a real PDF even when an image request never finishes", {
+  skip: !process.env.PAYSTUB_TEST_CHROME,
+}, async () => {
+  const http = require("node:http");
+  const puppeteer = require("puppeteer");
+  const sockets = new Set();
+  let requestsStarted = 0;
+  const server = http.createServer(() => { requestsStarted++; });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${server.address().port}/slow`;
+  try {
+    const baseline = await puppeteer.launch({
+      executablePath: process.env.PAYSTUB_TEST_CHROME,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+    try {
+      const page = await baseline.newPage();
+      await assert.rejects(
+        page.setContent(`<html><body><img src="${url}"></body></html>`,
+          { waitUntil: "networkidle0", timeout: 1500 }),
+        /timeout/i,
+      );
+    } finally {
+      await baseline.close();
+    }
+    assert.ok(requestsStarted > 0);
+    const baselineRequests = requestsStarted;
+    const launcher = async (options) => {
+      const browser = await puppeteer.launch({
+        ...options,
+        executablePath: process.env.PAYSTUB_TEST_CHROME,
+      });
+      const newPage = browser.newPage.bind(browser);
+      browser.newPage = async () => {
+        const page = await newPage();
+        const setContent = page.setContent.bind(page);
+        page.setContent = (html, settings) =>
+          setContent(html.replace("</body>", `<img src="${url}"></body>`), settings);
+        return page;
+      };
+      return browser;
+    };
+    const v2 = harness({ v2: true, browserLauncher: launcher });
+    const result = await run(v2.controllers.tattoo, requests.tattoo);
+    assert.equal(result.statusCode, 200);
+    assert.equal(v2.receiptBuffers.length, 1);
+    assert.equal(v2.receiptBuffers[0].subarray(0, 5).toString(), "%PDF-");
+    assert.equal(v2.savedReceipts.length, 1);
+    assert.equal(result.body.stats.netPay, 82.4);
+    assert.ok(requestsStarted > baselineRequests);
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});
 
 async function run(controller, body) {
   const res = {

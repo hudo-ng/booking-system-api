@@ -354,7 +354,7 @@ export const generateTattooPaystubV2 = async (
     try {
       const page = await browser.newPage();
       await page.setViewport({ width: 302, height: 100 });
-      await page.setContent(receiptHtml, { waitUntil: "networkidle0" });
+      await page.setContent(receiptHtml, { waitUntil: "domcontentloaded" });
       const contentHeightPx = await page.evaluate(
         () => document.body.scrollHeight,
       );
