@@ -1843,6 +1843,19 @@ export const addEmployee = async (req: Request, res: Response) => {
         .json({ error: "Email, password, and name are required parameters." });
     }
 
+    // Soft-deleted users keep their email, which is still unique in the database
+    const existing = await prisma.user.findUnique({
+      where: { email },
+      select: { deletedAt: true },
+    });
+    if (existing) {
+      return res.status(409).json({
+        error: existing.deletedAt
+          ? "This email belongs to a deleted employee account. Please use a different email."
+          : "This email is already in use. Please use a different email.",
+      });
+    }
+
     const hashed = await bcrypt.hash(password, 10);
     const nano = customAlphabet("abcdefghijklmnopqrstuvwxyz0123456789", 5);
     const base =
@@ -1915,7 +1928,13 @@ export const addEmployee = async (req: Request, res: Response) => {
       role: user.role,
       position: user.position,
     });
-  } catch (error) {
+  } catch (error: any) {
+    // The email can be taken between the check above and the insert
+    if (error?.code === "P2002" && error.meta?.target?.includes("email")) {
+      return res.status(409).json({
+        error: "This email is already in use. Please use a different email.",
+      });
+    }
     console.error("Error creating employee:", error);
     return res.status(500).json({ error: "Internal server error" });
   }
